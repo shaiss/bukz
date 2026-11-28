@@ -44,9 +44,10 @@ node bin/bukz.mjs anomalies       # (also: spot-check, mismatches, rules, rule-c
                                   #  uncategorized, match, categories, budgets)
 node bin/bukz.mjs pl              # reporting: pl, cashflow, balances, variance, outlook
 node bin/bukz.mjs payee-match     # read-only: proposed categories for the uncategorized backlog, ranked by
-                                  # account/payee; confidence + rule per proposal; Zelle/Venmo/Cash App/
-                                  # PayPal/transfers-to-people are `review`, never matched; --account,
-                                  # --rules, --min-confidence; reports holdout precision; docs/payee-match.md
+                                  # account/payee; confidence + rule per proposal; below 0.70 stays listed
+                                  # as a low-confidence lead; Zelle/Venmo/Cash App/PayPal/transfers-to-people
+                                  # are `review`, never matched; --account, --rules, --min-confidence;
+                                  # reports holdout precision; apply per row with recategorize; docs/payee-match.md
 node bin/bukz.mjs ghosts --account X  # read-only: imported duplicates (same amount + bank payee,
                                   # 1-5 days, two YNAB import ids); --text; docs/ghosts.md
 node bin/bukz.mjs drift --account X --issuer-file F  # read-only: cleared balance vs an

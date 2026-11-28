@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,7 @@ import {
   propose,
   matchBacklog,
   evaluateHoldout,
+  DEFAULT_CONFIDENCE_THRESHOLD,
 } from '../src/analysis/payee-match.mjs';
 import { run as runCommand } from '../src/commands/payee-match.mjs';
 
@@ -86,6 +87,59 @@ test('p2pReview: ordinary merchants are not flagged (word boundaries)', () => {
   }
 });
 
+test('p2pReview: typographic P2P variants always go to review', () => {
+  for (const payee of [
+    'PP *Example Person',
+    'PP *EXAMPLE SHOP',
+    'PP*Example Person',
+    'CASH  APP*Example Person',
+    'CASH  APP Example Person',
+    'cash-app Example Person',
+    'Cash-App*Example Person',
+    'Pay Pal *Example Person',
+    'Pay Pal Example',
+  ]) {
+    assert.deepEqual(p2pReview({ payee }), { reason: 'p2p', field: 'payee' }, payee);
+  }
+});
+
+test('p2pReview wins over a curated rule or high-confidence history when memo or importPayee hits', () => {
+  const hist = Array.from({ length: 8 }, (_, i) => ({
+    id: `h${i}`, date: `2026-01-0${i + 1}`, payee: 'Example Grocer',
+    category: 'Groceries', categoryId: 'g', approved: true, transfer: false,
+  }));
+  const idx = buildHistoryIndex(hist);
+  const rules = [{ payee: 'Example Grocer', category: 'Groceries', active: true }];
+  const memoHit = propose(
+    { payee: 'Example Grocer', category: null, memo: 'sent via Venmo' },
+    idx,
+  );
+  const importHit = propose(
+    { payee: 'Example Grocer', category: null, importPayeeNameOriginal: 'ZELLE FROM EXAMPLE' },
+    idx,
+  );
+  assert.deepEqual(memoHit, { status: 'review', reason: 'p2p', field: 'memo' });
+  assert.deepEqual(importHit, { status: 'review', reason: 'p2p', field: 'importPayee' });
+
+  const curatedMemo = matchBacklog(
+    hist,
+    [{ id: 'u1', date: '2026-02-01', payee: 'Example Grocer', category: null, memo: 'sent via Venmo' }],
+    { rules },
+  );
+  assert.equal(curatedMemo.payees[0].status, 'review');
+  assert.equal(curatedMemo.payees[0].proposal, undefined);
+  assert.deepEqual(curatedMemo.payees[0].review, { reason: 'p2p', field: 'memo' });
+
+  const curatedImport = matchBacklog(
+    hist,
+    [{ id: 'u2', date: '2026-02-01', payee: 'Example Grocer', category: null, importPayeeNameOriginal: 'ZELLE FROM EXAMPLE' }],
+    { rules },
+  );
+  assert.equal(curatedImport.payees[0].status, 'review');
+  assert.equal(curatedImport.payees[0].proposal, undefined);
+  assert.deepEqual(curatedImport.payees[0].review, { reason: 'p2p', field: 'importPayee' });
+});
+
 // ── training eligibility ─────────────────────────────────────────────────
 test('isTrainable: only approved, categorized, non-transfer, non-P2P rows in a real category', () => {
   const ok = { payee: 'Example', category: 'Groceries', categoryId: 'c', approved: true, transfer: false };
@@ -126,13 +180,19 @@ test('M3 history-fuzzy: near-miss merchant string carries similarity and the pay
   assert.ok(p.proposal.confidence < p.proposal.evidence.similarity); // similarity × shrunk dominance
 });
 
-test('M4 split-history payee gets a low-confidence proposal, hidden by --min-confidence', () => {
-  assert.equal(find(backlog(), 'Example Superstore').proposal.confidence, 0.5);
+test('M4 split-history payee is listed as a low-confidence lead by default, hidden only by --min-confidence', () => {
+  const listed = find(backlog(), 'Example Superstore');
+  assert.equal(listed.status, 'proposed');
+  assert.equal(listed.proposal.confidence, 0.5);
+  assert.equal(listed.proposal.lowConfidence, true);
+  assert.ok(listed.proposal.confidence < DEFAULT_CONFIDENCE_THRESHOLD);
+  assert.ok(backlog().summary.lowConfidence >= 1);
   const res = matchBacklog(fx.transactions, fx.transactions, { categoryNames, rules, minConfidence: 0.6 });
   assert.equal(find(res, 'Example Superstore').status, 'belowMinConfidence');
   assert.equal(find(res, 'Example Superstore').proposal.category, 'Groceries');
   assert.equal(res.summary.belowMinConfidence, 1);
   assert.equal(res.summary.proposed, backlog().summary.proposed - 1);
+  assert.equal(res.summary.lowConfidence, backlog().summary.lowConfidence - listed.uncategorizedCount);
 });
 
 test('M5 person-to-person is review and never carries a category', () => {
@@ -231,6 +291,20 @@ test('output is deterministic regardless of input row order', () => {
   const shuffled = [...fx.transactions].reverse();
   const b = JSON.stringify(matchBacklog(shuffled, shuffled, { categoryNames, rules }));
   assert.equal(a, b);
+});
+
+test('review.field is chosen by stable transaction id, not input order', () => {
+  const rows = [
+    { id: 'z-later', date: '2026-02-02', payee: 'Example Person', account: 'Demo Checking', category: null, memo: 'sent via Venmo', transfer: false },
+    { id: 'a-first', date: '2026-02-01', payee: 'Example Person', account: 'Demo Checking', category: null, importPayeeNameOriginal: 'ZELLE FROM EXAMPLE', transfer: false },
+  ];
+  const forward = matchBacklog(rows, rows, {});
+  const backward = matchBacklog([...rows].reverse(), [...rows].reverse(), {});
+  assert.equal(forward.payees[0].status, 'review');
+  assert.deepEqual(forward.payees[0].review, { reason: 'p2p', field: 'importPayee' });
+  assert.deepEqual(forward.payees[0].review, backward.payees[0].review);
+  assert.deepEqual(forward.payees[0].txnIds, ['a-first', 'z-later']);
+  assert.equal(forward.payees[0]._reviewTxnId, undefined);
 });
 
 test('near-tied neighbours in different categories lower confidence rather than picking one silently', () => {
@@ -336,6 +410,25 @@ test('evaluateHoldout on the fixture: pinned aggregates', () => {
   assert.deepEqual(e.overall.byThreshold['0.50'], { proposed: 4, correct: 2, precision: 0.5, coverage: 1 });
 });
 
+test('evaluateHoldout applies curated rules when loaded; history stays train-only', () => {
+  const rows = [
+    ...[1, 2, 3, 4, 5, 6, 7, 8].map((i) => row(i, 'Example A', 'X')),
+    row(9, 'Example Utility Co', 'Utilities'),
+    row(10, 'Example A', 'X'),
+  ];
+  const without = evaluateHoldout(rows, { holdout: 0.2 });
+  assert.equal(without.overall.byThreshold['0.50'].proposed, 1);
+  assert.equal(without.unproposed, 1);
+  const withRules = evaluateHoldout(rows, {
+    holdout: 0.2,
+    rules: [{ payee: 'Example Utility Co', category: 'Utilities' }],
+  });
+  assert.equal(withRules.trainRows, 8);
+  assert.equal(withRules.overall.byThreshold['0.50'].proposed, 2);
+  assert.equal(withRules.unproposed, 0);
+  assert.ok(withRules.byRule['curated-exact']);
+});
+
 // ── command ──────────────────────────────────────────────────────────────
 const cli = (extra = [], args = CLI) =>
   spawnSync(process.execPath, [...args, ...extra], { cwd: ROOT, encoding: 'utf8' });
@@ -346,14 +439,24 @@ test('CLI: JSON on stdout led by meta; proposals only, with the no-write note', 
   const o = JSON.parse(r.stdout);
   assert.equal(o.meta.provider, 'fixture');
   assert.match(o.note, /Nothing was written/);
+  assert.match(o.note, /no batch apply/i);
+  assert.equal(o.query.minConfidence, 0);
+  assert.equal(o.query.confidenceThreshold, 0.7);
   assert.equal(o.summary.uncategorizedRows, 16);
   assert.equal(o.payeesListed.total, o.payees.length);
   assert.ok(o.evaluation);
   for (const g of o.payees) {
     assert.ok(['proposed', 'review', 'none', 'belowMinConfidence'].includes(g.status));
     if (g.status === 'review') assert.equal(g.proposal, undefined);
-    if (g.proposal) assert.ok(g.proposal.confidence >= 0 && g.proposal.confidence <= 1 && g.proposal.rule);
+    if (g.proposal) {
+      assert.ok(g.proposal.confidence >= 0 && g.proposal.confidence <= 1 && g.proposal.rule);
+      if (g.proposal.confidence < 0.7) assert.equal(g.proposal.lowConfidence, true);
+      else assert.equal(g.proposal.lowConfidence, undefined);
+    }
   }
+  const low = o.payees.filter((g) => g.status === 'proposed' && g.proposal.lowConfidence);
+  assert.ok(low.length >= 1);
+  assert.equal(o.summary.lowConfidence, low.reduce((n, g) => n + g.uncategorizedCount, 0));
 });
 
 test('CLI: --account filters the backlog (repeatable); history stays global', () => {
@@ -372,6 +475,45 @@ test('CLI: --top caps the listing but not the summary; --no-evaluate skips the r
   assert.deepEqual(o.payeesListed, { listed: 2, total: 15 });
   assert.equal(o.summary.uncategorizedRows, 16);
   assert.equal(o.evaluation, null);
+});
+
+test('CLI: --min-confidence groups are excluded from the listing before --top is applied', () => {
+  const o = JSON.parse(cli(['--min-confidence', '0.6', '--top', '100', '--no-evaluate']).stdout);
+  assert.ok(o.payees.every((g) => g.status !== 'belowMinConfidence'));
+  assert.equal(o.summary.belowMinConfidence, 1);
+  assert.equal(o.payeesListed.total, 14); // 15 groups minus the hidden Superstore group
+  const capped = JSON.parse(cli(['--min-confidence', '0.6', '--top', '3', '--no-evaluate']).stdout);
+  assert.equal(capped.payees.length, 3);
+  assert.ok(capped.payees.every((g) => g.status !== 'belowMinConfidence'));
+  assert.deepEqual(capped.payeesListed, { listed: 3, total: 14 });
+  // a qualifying group is not pushed out by a below-threshold group
+  assert.ok(capped.payees.every((g) => g.proposal ? g.proposal.confidence >= 0.6 : true));
+});
+
+test('CLI: an empty categories array trains nothing; a missing key still trains', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bukz-pm-cats-'));
+  const hist = {
+    id: 'h1', date: '2026-01-01', amount: -10, payee: 'Example Unique Shop',
+    category: 'Groceries', categoryId: 'g', account: 'Demo Checking', memo: '',
+    status: 'cleared', approved: true, transfer: false, provider: 'fixture',
+  };
+  const open = {
+    id: 'u1', date: '2026-02-01', amount: -10, payee: 'Example Unique Shop',
+    category: null, categoryId: null, account: 'Demo Checking', memo: '',
+    status: 'cleared', approved: false, transfer: false, provider: 'fixture',
+  };
+  const base = { pulledAt: '2026-01-01T00:00:00.000Z', provider: 'fixture', since: '2026-01-01' };
+  const emptyPath = join(dir, 'empty.json');
+  const missingPath = join(dir, 'missing.json');
+  writeFileSync(emptyPath, JSON.stringify({ ...base, categories: [], transactions: [hist, open] }));
+  writeFileSync(missingPath, JSON.stringify({ ...base, transactions: [hist, open] }));
+  const empty = JSON.parse(cli(['--no-evaluate'], ['bin/bukz.mjs', 'payee-match', '--in', emptyPath]).stdout);
+  assert.equal(empty.summary.historyRowsUsed, 0);
+  assert.equal(empty.payees[0].status, 'none');
+  const missing = JSON.parse(cli(['--no-evaluate'], ['bin/bukz.mjs', 'payee-match', '--in', missingPath]).stdout);
+  assert.equal(missing.summary.historyRowsUsed, 1);
+  assert.equal(missing.payees[0].status, 'proposed');
+  assert.equal(missing.payees[0].proposal.category, 'Groceries');
 });
 
 test('CLI: bad arguments fail with a clear message and non-zero exit', () => {

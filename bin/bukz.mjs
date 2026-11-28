@@ -67,14 +67,18 @@ Analysis (read from the cache; all output is JSON)
                   and payees with the most uncategorized rows. Each proposal
                   carries a confidence and the rule that matched (curated-exact,
                   curated-normalized, history-exact, history-normalized,
-                  history-fuzzy). Zelle/Venmo/Cash App/PayPal/transfers to people
-                  are never matched: status "review". Also reports precision +
-                  coverage per confidence threshold on held-out approved history.
+                  history-fuzzy). Confidence below 0.70 is marked lowConfidence
+                  and still listed. Zelle/Venmo/Cash App/PayPal/transfers to
+                  people are never matched: status "review". Also reports
+                  precision + coverage per confidence threshold on held-out
+                  approved history.
                     --account <id|name|fragment> (repeatable)  --rules FILE
-                    --min-confidence 0..1  --min-similarity 0..1 (default 0.8)
-                    --holdout 0..1 (default 0.2)  --top N (default 100)
-                    --no-evaluate
-                    Apply with recategorize (dry-run, then --yes). Docs: docs/payee-match.md
+                    --min-confidence 0..1 (default 0; hides, does not label)
+                    --min-similarity 0..1 (default 0.8)
+                    --holdout F (default 0.2; must be > 0 and < 1)
+                    --top N (default 100)  --no-evaluate
+                    Apply one row at a time with recategorize (dry-run, then
+                    --yes). No batch apply. Docs: docs/payee-match.md
                     Demo: payee-match --in fixtures/payee-match.json
   match           Find transactions matching a receipt
                     --amount 42.50 --date YYYY-MM-DD [--window DAYS] [--payee TEXT]

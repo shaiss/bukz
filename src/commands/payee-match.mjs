@@ -9,6 +9,7 @@ import {
   evaluateHoldout,
   buildHistoryIndex,
   DEFAULT_MIN_SIMILARITY,
+  DEFAULT_CONFIDENCE_THRESHOLD,
 } from '../analysis/payee-match.mjs';
 
 const LIST_CAP = 100; // payee groups listed by default; counts in summary are complete
@@ -21,10 +22,14 @@ const LIST_CAP = 100; // payee groups listed by default; counts in summary are c
 // (dry-run first, `--yes` only after the user's explicit OK).
 //   --account <id|name|fragment>   repeatable; default: all accounts
 //   --rules FILE                   curated rules (default config/rules.json if present)
-//   --min-confidence 0..1          hide proposals below this (counted, not listed)
+//   --min-confidence 0..1          hide proposals below this (counted, not listed;
+//                                  default 0). Distinct from the 0.70 labeling
+//                                  cutoff: below 0.70 stays listed as a
+//                                  low-confidence lead unless this flag hides it.
 //   --min-similarity 0..1          fuzzy cutoff (default 0.8)
-//   --holdout 0..1                 fraction of newest approved history held out
-//                                  for the precision report (default 0.2)
+//   --holdout F                    fraction of newest approved history held out
+//                                  for the precision report (default 0.2;
+//                                  exclusive: must be > 0 and < 1)
 //   --top N                        payee groups to list (default 100)
 //   --no-evaluate                  skip the precision/coverage report
 export async function run(argv) {
@@ -47,7 +52,9 @@ export async function run(argv) {
   if (!Number.isInteger(top) || top < 1) throw new Error('--top must be a positive integer');
 
   const data = loadData(opts);
-  const categoryNames = data.categories?.length ? new Set(data.categories.map((c) => c.name)) : null;
+  const categoryNames = Array.isArray(data.categories)
+    ? new Set(data.categories.map((c) => c.name))
+    : null;
 
   let scope = data.transactions;
   let accountNames = null;
@@ -72,7 +79,8 @@ export async function run(argv) {
   const result = matchBacklog(data.transactions, scope, {
     categoryNames, index, rules, minConfidence, minSimilarity,
   });
-  const listed = result.payees.slice(0, top);
+  const listable = result.payees.filter((g) => g.status !== 'belowMinConfidence');
+  const listed = listable.slice(0, top);
   const evaluation = opts['no-evaluate']
     ? null
     : evaluateHoldout(data.transactions, {
@@ -90,16 +98,19 @@ export async function run(argv) {
       rulesFile,
       rulesLoaded: rules.length,
       minConfidence,
+      confidenceThreshold: DEFAULT_CONFIDENCE_THRESHOLD,
       minSimilarity,
       holdout,
       top,
     },
     note:
-      'Proposals only — leads, not verdicts. Nothing was written. Apply per row with ' +
-      '`recategorize --txn <id> --category "<name>"` (dry-run first; --yes only on explicit OK).',
+      'Proposals only — leads, not verdicts. Confidence below 0.70 is marked ' +
+      'lowConfidence and still listed. Nothing was written. Apply per row with ' +
+      '`recategorize --txn <id> --category "<name>"` (dry-run first; --yes only on explicit OK). ' +
+      'There is no batch apply.',
     ...result,
     payees: listed,
-    payeesListed: { listed: listed.length, total: result.payees.length },
+    payeesListed: { listed: listed.length, total: listable.length },
     evaluation,
   });
 }

@@ -18,10 +18,10 @@ node bin/bukz.mjs payee-match --in fixtures/payee-match.json \
 |---|---|
 | `--account X` | Limit the backlog (and the precision report's test rows) to an account (id, name or fragment). Repeatable. History is always global: a payee categorized on one account informs another. |
 | `--rules FILE` | Curated payee→category rules (`config/rules.json` if present; same schema as `rule-check`). |
-| `--min-confidence N` | Hide proposals below `N` (0–1). They are counted as `belowMinConfidence`, not listed as proposals. Default 0. |
-| `--min-similarity N` | Fuzzy cutoff (0–1, default 0.8). |
-| `--holdout F` | Fraction of the newest approved history held out for the precision report (default 0.2). |
-| `--top N` | Payee groups to list (default 100). Summary counts are always complete. |
+| `--min-confidence N` | Hide proposals below `N` (0–1). They are counted as `belowMinConfidence`, not listed. Default 0 (nothing hidden). This is an optional hide filter, not the 0.70 labeling cutoff. |
+| `--min-similarity N` | Fuzzy cutoff (0–1, default 0.8). Not widened for payees with no history. |
+| `--holdout F` | Fraction of the newest approved history held out for the precision report (default 0.2; must be greater than 0 and less than 1). |
+| `--top N` | Payee groups to list (default 100). Summary counts are always complete. Groups hidden by `--min-confidence` do not occupy listing slots and are not included in `payeesListed.total`. |
 | `--no-evaluate` | Skip the precision/coverage report. |
 
 ## What it does
@@ -35,10 +35,14 @@ ids, so a human can feed them to `recategorize`.
 Each group has one `status`:
 
 - `proposed`: carries `proposal: { category, confidence, rule, evidence }`.
+  When `confidence` is below 0.70, the proposal also has `lowConfidence: true`.
+  Those rows stay listed as low-confidence leads; they are not hidden.
 - `review`: person-to-person money or a transfer to a person. **Never** matched
   to a category. See below.
-- `none`: no rule fired (no history, or the history was unusable).
-- `belowMinConfidence`: a proposal exists but is under `--min-confidence`.
+- `none`: no rule fired (no usable history, or the history was unusable). Rows
+  with no history stay `none`; fuzzy matching is not widened to cover them.
+- `belowMinConfidence`: a proposal exists but is under the optional
+  `--min-confidence` hide filter. Counted, not listed.
 
 ### Rules, strongest first (the first that fires wins)
 
@@ -73,11 +77,15 @@ train it.
 
 A payee, bank-original payee text, or memo that mentions Zelle, Venmo, Cash App,
 Square Cash, PayPal, Apple Cash, Popmoney, QuickPay or P2P is `review`; so is a
-payee that mentions a transfer, xfer or wire. This is deliberately
-over-inclusive (a false `review` costs a glance; a wrong category on money sent
-to a person costs more). PayPal is always `review` because merchant versus
-person cannot be told from the payee string. These rows also never train the
-matcher, so a categorized Zelle row cannot leak into a fuzzy match.
+payee that mentions a transfer, xfer or wire. Spacing and hyphen variants are
+included (`CASH  APP`, `cash-app`, `Pay Pal`), as is the PayPal processor
+prefix (`PP *Name`). This is deliberately over-inclusive (a false `review`
+costs a glance; a wrong category on money sent to a person costs more). PayPal
+is always `review` because merchant versus person cannot be told from the
+payee string. The guard runs before curated rules and history, including when
+the P2P hit is only in the memo or the bank-original payee. These rows also
+never train the matcher, so a categorized Zelle row cannot leak into a fuzzy
+match.
 
 ## Precision against approved history
 
@@ -85,8 +93,10 @@ matcher, so a categorized Zelle row cannot leak into a fuzzy match.
 
 - **Method** (`temporal-holdout`): trainable rows are ordered by (date, id). The
   oldest `1 − holdout` train; the newest `holdout` are the test set (learn from
-  the past, categorize what comes next). Each test row is proposed from the
-  training index alone and scored against its approved category.
+  the past, categorize what comes next). The history index is built from the
+  training split only (test rows do not leak into history). When curated rules
+  are loaded, they are also applied to test rows, same as the live command.
+  Each test row is scored against its approved category.
 - `precision(t)` = correct / proposed at confidence ≥ `t`. `null` when nothing
   cleared `t`.
 - `coverage(t)` = proposed at confidence ≥ `t` / eligible test rows. Eligible
@@ -97,9 +107,11 @@ matcher, so a categorized Zelle row cannot leak into a fuzzy match.
   thresholds 0.50, 0.60, 0.70, 0.80, 0.90, 0.95.
 - Aggregates only: no payee, amount or account appears in `evaluation`.
 
-Treat a low-coverage, high-precision threshold as the "safe to batch for
-review" tier and everything lower as "ask the human". The command does not
-choose a threshold for you.
+The default confidence threshold is 0.70: proposals at or above it are ordinary
+leads, and proposals below it are still shown, marked `lowConfidence`. These
+are leads for a human to review, not answers, and they are not hidden. Apply
+one row at a time with `recategorize`. There is no batch apply and no write
+path in this command.
 
 ## Applying a proposal
 
@@ -108,4 +120,4 @@ node bin/bukz.mjs recategorize --txn <id> --category "<proposed category>"      
 node bin/bukz.mjs recategorize --txn <id> --category "<proposed category>" --yes  # only after explicit OK
 ```
 
-`payee-match` has no `--yes` and no write path. There is no bulk apply.
+`payee-match` has no `--yes` and no write path. There is no batch apply.

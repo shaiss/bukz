@@ -19,7 +19,7 @@ import { isUncategorized } from './categorization.mjs';
 //
 // Confidence is a deterministic score in [0,1], not a probability:
 //   shrunk(top, n) = (top+1) / (n+2)    dominance of the top category (Laplace), shrunk
-//                                       toward 0 for thin history (n = rows)
+//                                       toward 0.5 for thin history (n = rows)
 //   curated-exact 0.99, curated-normalized 0.95
 //   history-exact = shrunk, history-normalized = 0.95 * shrunk
 //   history-fuzzy = similarity * shrunk (pooled over near-tied neighbours)
@@ -27,11 +27,17 @@ import { isUncategorized } from './categorization.mjs';
 // and coverage per threshold against approved history.
 
 export const DEFAULT_MIN_SIMILARITY = 0.8;
+// Labeling cutoff only: proposals below this stay listed, marked lowConfidence.
+// It does not hide rows. `--min-confidence` is the optional hide filter (default 0).
+export const DEFAULT_CONFIDENCE_THRESHOLD = 0.7;
 export const THRESHOLDS = [0.5, 0.6, 0.7, 0.8, 0.9, 0.95];
 
 // ── person-to-person detection ───────────────────────────────────────────
+// Spacing and hyphen variants, plus the PayPal processor prefix "PP *".
+// cash[\s-]*app covers cashapp, "cash app", "CASH  APP" and "cash-app";
+// pay[\s-]*pal covers paypal, "Pay Pal" and "pay-pal".
 const P2P_RE =
-  /\b(zelle|venmo|cash\s?app|cashapp|square\s?cash|paypal|apple\s?cash|popmoney|quickpay|p2p|peer[\s-]?to[\s-]?peer)\b/i;
+  /\b(?:zelle|venmo|cash[\s-]*app|square[\s-]*cash|pay[\s-]*pal|apple[\s-]*cash|popmoney|quickpay|p2p|peer[\s-]?to[\s-]?peer)\b|\bpp\s*\*/i;
 const TRANSFERISH_RE = /\b(transfer|xfer|wire)\b/i;
 
 // Returns null, or { reason, field } for the first field that looks like P2P /
@@ -255,8 +261,22 @@ export function propose(txn, index, opts = {}) {
   });
 }
 
+
+function proposalFields(p) {
+  return {
+    category: p.category,
+    confidence: p.confidence,
+    rule: p.rule,
+    evidence: p.evidence,
+    ...(p.lowConfidence ? { lowConfidence: true } : {}),
+  };
+}
+
 function proposed(category, confidence, rule, evidence) {
-  return { status: 'proposed', category, confidence: round(confidence), rule, evidence };
+  const conf = round(confidence);
+  const out = { status: 'proposed', category, confidence: conf, rule, evidence };
+  if (conf < DEFAULT_CONFIDENCE_THRESHOLD) out.lowConfidence = true;
+  return out;
 }
 
 // ── backlog ──────────────────────────────────────────────────────────────
@@ -307,12 +327,18 @@ export function matchBacklog(all, scope, opts = {}) {
           status,
           uncategorizedCount: 0,
           txnIds: [],
-          ...(p.status === 'review' ? { review: { reason: p.reason, field: p.field } } : {}),
-          ...(p.status === 'proposed'
-            ? { proposal: { category: p.category, confidence: p.confidence, rule: p.rule, evidence: p.evidence } }
+          ...(p.status === 'review'
+            ? { review: { reason: p.reason, field: p.field }, _reviewTxnId: String(t.id ?? '') }
             : {}),
+          ...(p.status === 'proposed' ? { proposal: proposalFields(p) } : {}),
         })
       );
+    } else if (p.status === 'review') {
+      const id = String(t.id ?? '');
+      if (id.localeCompare(g._reviewTxnId) < 0) {
+        g.review = { reason: p.reason, field: p.field };
+        g._reviewTxnId = id;
+      }
     }
     g.uncategorizedCount++;
     g.txnIds.push(t.id);
@@ -323,7 +349,7 @@ export function matchBacklog(all, scope, opts = {}) {
     .sort((x, y) => y.uncategorized - x.uncategorized || String(x.account).localeCompare(String(y.account)));
   const rankOf = new Map(accountRank.map((a, i) => [a.account, i]));
   const payees = [...groups.values()]
-    .map((g) => ({ ...g, txnIds: g.txnIds.sort() }))
+    .map(({ _reviewTxnId, ...g }) => ({ ...g, txnIds: g.txnIds.sort() }))
     .sort(
       (x, y) =>
         rankOf.get(x.account ?? '—') - rankOf.get(y.account ?? '—') ||
@@ -340,6 +366,7 @@ export function matchBacklog(all, scope, opts = {}) {
       review: sum('review'),
       none: sum('none'),
       belowMinConfidence: sum('belowMinConfidence'),
+      lowConfidence: payees.filter((g) => g.status === 'proposed' && g.proposal?.lowConfidence).reduce((n, g) => n + g.uncategorizedCount, 0),
       byRule: Object.fromEntries(Object.entries(byRule).sort(([a], [b]) => a.localeCompare(b))),
       historyRowsUsed: index.trained,
     },
@@ -352,8 +379,9 @@ export function matchBacklog(all, scope, opts = {}) {
 // Measure precision against approved history. Trainable rows are ordered by
 // (date, id); the oldest (1 - holdout) fraction trains, the newest `holdout`
 // fraction is the test set — the realistic direction (learn from the past,
-// categorize what comes next). Each test row is proposed from the training
-// index alone and scored against its approved category. Aggregates only.
+// categorize what comes next). The history index is built from the training
+// split only (no test-row leakage into history). When curated rules are
+// loaded, they are also applied, same as the live command. Aggregates only.
 //   precision(t) = correct / proposed at confidence >= t   (null if none)
 //   coverage(t)  = proposed at confidence >= t / eligible test rows
 // `eligible` excludes person-to-person rows (never matched by design).

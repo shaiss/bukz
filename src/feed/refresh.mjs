@@ -1,8 +1,13 @@
 export const DEFAULT_PULL_INTERVAL_HOURS = 3;
+// One week. 168 hours is 604_800_000 ms, which is under 2^31-1, so
+// setTimeout receives a delay it can represent.
+export const MAX_PULL_INTERVAL_HOURS = 168;
+export const MS_PER_HOUR = 60 * 60 * 1000;
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
-// Non-negative integer hours. Unset or empty uses the default. 0 disables.
-// The raw value is never echoed — it might have been a secret pasted into
-// the wrong variable.
+// Integer hours. Unset or empty uses the default. 0 disables. 1–168 are
+// accepted. The raw value is never echoed — it might have been a secret
+// pasted into the wrong variable.
 export function parsePullIntervalHours(raw, fallback = DEFAULT_PULL_INTERVAL_HOURS) {
   if (raw === undefined || raw === null || raw === '') return fallback;
   const text = typeof raw === 'number' && Number.isInteger(raw) && raw >= 0
@@ -11,7 +16,22 @@ export function parsePullIntervalHours(raw, fallback = DEFAULT_PULL_INTERVAL_HOU
   if (text === null || !/^\d+$/.test(text)) {
     throw new Error('BUKZ_PULL_INTERVAL_HOURS must be a non-negative integer (0 disables).');
   }
-  return Number(text);
+  const hours = Number(text);
+  if (hours > MAX_PULL_INTERVAL_HOURS) {
+    throw new Error('BUKZ_PULL_INTERVAL_HOURS must be 0–168');
+  }
+  return hours;
+}
+
+export function pullIntervalMs(hours) {
+  if (!Number.isInteger(hours) || hours < 1 || hours > MAX_PULL_INTERVAL_HOURS) {
+    throw new Error('BUKZ_PULL_INTERVAL_HOURS must be 0–168');
+  }
+  const ms = hours * MS_PER_HOUR;
+  if (ms > MAX_TIMEOUT_MS) {
+    throw new Error('BUKZ_PULL_INTERVAL_HOURS must be 0–168');
+  }
+  return ms;
 }
 
 // Scheduled pull for feed-serve. The HTTP handler still never calls YNAB;
@@ -33,7 +53,7 @@ export function startPullRefresh({
     throw new Error('startPullRefresh requires a pull function');
   }
 
-  const intervalMs = hours * 60 * 60 * 1000;
+  const intervalMs = pullIntervalMs(hours);
   let timer = null;
   let stopped = false;
   let inFlight = false;

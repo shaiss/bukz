@@ -56,7 +56,7 @@ The feed serves the last successful cache. The HTTP handler does not block on a 
 - Older than 6 hours → the same kinds, computed from that cache, with `status: "stub"`.
 - No cache, or a cache with no transactions → five placeholder items, `status: "stub"`. The variance placeholder is not a spending signal (`summary` says so).
 
-`feed-serve` also refreshes the default cache in-process every 3 hours (`BUKZ_PULL_INTERVAL_HOURS`, default 3; `0` disables). The first background pull waits a full interval after startup (the Railway start command already pulls once). A failed pull keeps the last cache and is retried on the next interval; pulls never overlap. Refresh logs are JSON counts and booleans only (`ok`, `fetched`, `total`, `incremental`) — no paths, payees, amounts, error text, or secrets. `--in FILE` disables the timer so a fixture is never overwritten. The HTTP handler still never calls YNAB.
+`feed-serve` also refreshes the default cache in-process every 3 hours (`BUKZ_PULL_INTERVAL_HOURS`, default 3; `0` disables; accepted range 0–168). The first background pull waits a full interval after startup (the Railway start command already pulls once). A failed pull keeps the last cache and is retried on the next interval; pulls never overlap. Refresh logs are JSON counts and booleans only (`ok`, `fetched`, `total`, `incremental`) — no paths, payees, amounts, error text, or secrets. `--in FILE` disables the timer so a fixture is never overwritten. The HTTP handler still never calls YNAB.
 
 ## Deny list
 

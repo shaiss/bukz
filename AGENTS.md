@@ -148,7 +148,7 @@ bound onto a public interface by accident. `GET /api/feed/recent` with
 `localhost`, and `::1` hard-fail unless `--allow-non-loopback` or
 `BUKZ_FEED_ALLOW_NON_LOOPBACK=1`. The HTTP handler never calls YNAB; an
 in-process pull refreshes the default cache every 3 hours
-(`BUKZ_PULL_INTERVAL_HOURS`, `0` disables; `--in` turns it off). Contract:
+(`BUKZ_PULL_INTERVAL_HOURS`, default 3, accepted range 0–168, `0` disables; `--in` turns it off). Contract:
 `docs/feed.md`. This repo is public — Cipher must CLEAR before that flag.
 Refusal errors do not include secrets.
 

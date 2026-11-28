@@ -11,7 +11,10 @@ import { pullCache } from '../src/commands/pull.mjs';
 import { saveCache, loadData } from '../src/data.mjs';
 import {
   DEFAULT_PULL_INTERVAL_HOURS,
+  MAX_PULL_INTERVAL_HOURS,
+  MS_PER_HOUR,
   parsePullIntervalHours,
+  pullIntervalMs,
   refreshHoursFor,
   refreshLog,
   startPullRefresh,
@@ -79,6 +82,36 @@ test('parsePullIntervalHours: default 3, 0 disables, typo throws without echoing
   );
   for (const raw of ['-1', '3.5', ' 3', '3 ', '1e2', 'true', 'nope', 1.5, -3]) {
     assert.throws(() => parsePullIntervalHours(raw), /non-negative integer/);
+  }
+});
+
+test('parsePullIntervalHours: 168 is the maximum; 169 and large values are rejected without echoing the value', () => {
+  assert.equal(MAX_PULL_INTERVAL_HOURS, 168);
+  assert.equal(parsePullIntervalHours('168'), 168);
+  assert.equal(parsePullIntervalHours(168), 168);
+  const ms = pullIntervalMs(168);
+  assert.equal(ms, 168 * MS_PER_HOUR);
+  assert.equal(ms, 604_800_000);
+  assert.ok(ms <= 2 ** 31 - 1);
+  assert.ok(MAX_PULL_INTERVAL_HOURS * MS_PER_HOUR <= 2 ** 31 - 1);
+  const planted = '1000';
+  assert.throws(
+    () => parsePullIntervalHours(planted),
+    (err) => {
+      assert.match(err.message, /BUKZ_PULL_INTERVAL_HOURS must be 0–168/);
+      assert.equal(err.message.includes(planted), false);
+      return true;
+    },
+  );
+  for (const raw of ['169', 169, '597', '1000', 1000, '999999']) {
+    assert.throws(
+      () => parsePullIntervalHours(raw),
+      (err) => {
+        assert.match(err.message, /BUKZ_PULL_INTERVAL_HOURS must be 0–168/);
+        assert.equal(err.message.includes(String(raw)), false);
+        return true;
+      },
+    );
   }
 });
 

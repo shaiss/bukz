@@ -12,7 +12,7 @@ Propose categories for everything uncategorized, and review everything unapprove
 1. **Get data:** see `_shared/data-prep.md` (fresh pull, or `--in fixtures/sample.json` for demo).
 2. **List the inbox:** `node bin/bukz.mjs uncategorized` (output is capped at 100 rows per bucket; the `count` field has the true total — say if you're only seeing a page).
 3. **Load the vocabulary:** see `_shared/data-prep.md` (only ever propose categories that exist in the user's budget).
-4. **Propose a category for each uncategorized transaction:**
+4. **Propose a category for each uncategorized transaction.** Start from `node bin/bukz.mjs payee-match` (read-only; add `--account` to focus). Its `proposal.confidence` and `proposal.rule` are the evidence; `status: review` rows (Zelle, Venmo, Cash App, PayPal, transfers to people) go to the ask-the-human pile, never to a category. Judge its proposals before presenting them; it does not decide. For rows it leaves as `none`:
    - Best evidence: the same payee's categorized history elsewhere in the cache.
    - Next: merchant-type inference from the payee name and amount.
    - A bare "Check #204" is unknowable from data — put it in the ask-the-human pile, don't guess.

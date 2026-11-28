@@ -1,0 +1,18 @@
+[
+  {
+    "payee": "Example Utility Co",
+    "category": "Utilities",
+    "active": true,
+    "notes": "Synthetic curated rule"
+  },
+  {
+    "payee": "Example Insurance",
+    "category": "Insurance",
+    "active": true
+  },
+  {
+    "payee": "Example Inactive",
+    "category": "Home",
+    "active": false
+  }
+]

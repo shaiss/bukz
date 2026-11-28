@@ -14,8 +14,9 @@ import { ROOT } from '../env.mjs';
 
 // Long-running read-only feed for famdash. Prints one JSON line at startup
 // (booleans, paths, and the refresh interval — never the API key). Periodic
-// refresh lines are counts and booleans only. Request logs are omitted so
-// we never echo Authorization.
+// refresh lines are counts and booleans only. After that, one counts-only
+// line per feed response (items by status, which seal checks tripped).
+// Request logs are omitted so we never echo Authorization.
 export async function run(argv) {
   const opts = parse(argv, {
     port: { type: 'string' },
@@ -50,7 +51,7 @@ export async function run(argv) {
 
   const loopback = isLoopbackHost(host);
   const auth = Boolean(process.env.BUKZ_API_KEY);
-  const server = await startFeedServer({ port, host, dataPath, billsPath });
+  const server = await startFeedServer({ port, host, dataPath, billsPath, log: logFeedDiagnostics });
   const refresh = startPullRefresh({
     intervalHours: plan.intervalHours,
     pull: () => pullForRefresh(plan.provider, dataPath),
@@ -183,4 +184,10 @@ function assertHost(host) {
     throw new Error('Host must be a hostname or IP (default 127.0.0.1). Set --host or BUKZ_FEED_HOST.');
   }
   return host;
+}
+
+// One JSON line per /api/feed/recent response: item counts by status and the
+// fixed names of any seal checks that tripped. No values, ids, or headers.
+export function logFeedDiagnostics(payload) {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
 }

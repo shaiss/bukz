@@ -27,6 +27,7 @@ node bin/bukz.mjs pull --full     # re-fetch everything (ignore the cache cursor
 node bin/bukz.mjs sync-config     # hub Sheet → config/bills.json + rules.json (demo: --from fixtures/sheets-hub.json)
 node bin/bukz.mjs anomalies       # (also: spot-check, mismatches, rules, rule-check, uncategorized, match, categories, budgets)
 node bin/bukz.mjs pl              # reporting: pl, cashflow, balances, variance, outlook
+node bin/bukz.mjs payee-match     # read-only category PROPOSALS for the uncategorized backlog (confidence + rule; below 0.70 = low-confidence lead, still listed; P2P = review); docs/payee-match.md
 node bin/bukz.mjs ghosts          # read-only imported-duplicate leads (+ drift vs an issuer balance you supply); docs/ghosts.md
 node bin/bukz.mjs serve           # localhost dashboard SPA over the cache (read-only)
 node bin/bukz.mjs feed-serve      # famdash GET /api/feed/recent (Bearer BUKZ_API_KEY; non-loopback hard-fails; see docs/feed.md)
@@ -49,7 +50,7 @@ src/providers/         ynab.mjs, xero.mjs — normalize to the shared transactio
                        shape documented in providers/index.mjs
 src/analysis/          pure functions: stats.mjs (median/MAD/robustZ),
                        anomalies.mjs, mismatches.mjs, rules.mjs,
-                       curated-rules.mjs, sample.mjs; reporting: money.mjs,
+                       curated-rules.mjs, payee-match.mjs (fuzzy proposals), sample.mjs; reporting: money.mjs,
                        period.mjs, pl.mjs, cashflow.mjs, variance.mjs, outlook.mjs
 src/data.mjs           cache I/O; data/transactions.json is the analysis input
 src/config.mjs         loader + atomic writer for config/ — gitignored curated

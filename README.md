@@ -27,7 +27,7 @@ Then just talk to it:
 | `anomalies` | Duplicate charges, amount outliers, refund/sign flips, recurring payments that stopped, suspicious new payees |
 | `mismatches` | Payees drifting out of their usual category |
 | `rules` | Derives payee→category rules from history, lists the uncategorized rows each would fix |
-| `triage` | Proposes categories for the uncategorized, reviews the unapproved |
+| `triage` | Proposes categories for the uncategorized (starting from `payee-match` proposals), reviews the unapproved |
 | `receipts` | Extracts receipt images/PDFs → ledger CSV, matches them to transactions, flags receipts missing from the books |
 | `weekly-checkpoint` | The weekly status row: balances, autopay check, 14-day cash coverage with 🔴/🟡/🟢 per account, flags, next actions |
 | `budget` | YNAB budget work: month-ahead progress, Age of Money, goal targets, assigning dollars (dry-run first, `--yes` after your OK), funding next month like last month |
@@ -46,6 +46,12 @@ node bin/bukz.mjs rule-check --in fixtures/sample.json --rules fixtures/rules.js
 
 After sync, commands keep reading local `config/*.json` via `loadConfig` — Sheets is
 a hydrate step, not a live dependency. See `docs/sheets-config.md`.
+
+Fuzzy payee matching: `payee-match` proposes a category where it finds a match from the books' own approved history (exact payee, normalized merchant variants such as `SQ *SHOP #123`, and bigram-fuzzy near-matches) plus curated rules, ranked by the accounts and payees with the most inbox work. Every proposal carries a confidence and the rule that matched. Results may also be `none` (no usable history; fuzzy matching is not widened to cover those rows) or `review`. Zelle, Venmo, Cash App, PayPal and transfers to people are never matched (`review`). Proposals below the 0.70 confidence default stay listed as low-confidence leads; they are not hidden. It also reports precision and coverage per confidence threshold against held-out approved history. Read-only: it proposes, and you apply a row at a time with `recategorize`. There is no batch apply. See `docs/payee-match.md`.
+
+```sh
+node bin/bukz.mjs payee-match --in fixtures/payee-match.json --rules fixtures/payee-match-rules.json   # demo
+```
 
 Imported duplicates: when a linked bank feed reports one charge twice a few days apart, YNAB keeps both. `ghosts --account <name>` lists those pairs (same amount and bank payee, 1–5 days apart, two YNAB import ids), with a config-driven allowlist for real repeats; `drift` compares the cleared balance with an issuer balance you supply and says how much of the gap the flagged copies explain. Both are read-only. See `docs/ghosts.md`.
 
@@ -83,7 +89,7 @@ Honest caveat: no local setup can make secrets provably invisible to a tool that
 - ~~Google Sheets → config sync (bills + curated rules) + curated rule-check~~ — shipped: `sync-config`, `rule-check` (exact payee match; see `docs/sheets-config.md`)
 - Entity-sliced P&L; Sheets write-back / richer hub sync
 - Xero invoices/bills (ACCPAY/ACCREC), QuickBooks provider
-- Fuzzy payee matching for curated rules (`SQ *SHOP` vs `SQ *SHOP #123`)
+- ~~Fuzzy payee matching~~ — shipped: `payee-match` (read-only proposals with confidence + rule; `docs/payee-match.md`). Next: feeding accepted proposals into the curated rule set
 - Packaging as an installable Claude Code plugin
 - ~~Famdash read-only feed~~ — shipped: `feed-serve` (`docs/feed.md`). Public URL still needs Cipher CLEAR.
 

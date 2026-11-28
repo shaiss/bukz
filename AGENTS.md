@@ -43,6 +43,11 @@ node bin/bukz.mjs sync-config     # hub Sheet → config/bills.json + config/rul
 node bin/bukz.mjs anomalies       # (also: spot-check, mismatches, rules, rule-check,
                                   #  uncategorized, match, categories, budgets)
 node bin/bukz.mjs pl              # reporting: pl, cashflow, balances, variance, outlook
+node bin/bukz.mjs payee-match     # read-only: proposed categories for the uncategorized backlog, ranked by
+                                  # account/payee; confidence + rule per proposal; below 0.70 stays listed
+                                  # as a low-confidence lead; Zelle/Venmo/Cash App/PayPal/transfers-to-people
+                                  # are `review`, never matched; --account, --rules, --min-confidence;
+                                  # reports holdout precision; apply per row with recategorize; docs/payee-match.md
 node bin/bukz.mjs ghosts --account X  # read-only: imported duplicates (same amount + bank payee,
                                   # 1-5 days, two YNAB import ids); --text; docs/ghosts.md
 node bin/bukz.mjs drift --account X --issuer-file F  # read-only: cleared balance vs an
@@ -93,11 +98,14 @@ src/providers/          ynab.mjs, xero.mjs — normalize to the shared transacti
                         shape documented in providers/index.mjs
 src/analysis/           pure functions: stats.mjs (median/MAD/robustZ),
                         anomalies.mjs, mismatches.mjs, rules.mjs,
-                        curated-rules.mjs, sample.mjs, ghosts.mjs (imported
+                        curated-rules.mjs, payee-match.mjs (fuzzy proposals), sample.mjs, ghosts.mjs (imported
                         duplicates), drift.mjs (issuer-balance gap); reporting: money.mjs
                         (cent math), period.mjs, pl.mjs, cashflow.mjs,
                         variance.mjs, outlook.mjs; budget work: budget.mjs
 src/commands/           one thin wrapper per CLI command (read + write/mutating)
+fixtures/generate-payee-match.mjs  writes the SYNTHETIC payee-match.json /
+                        payee-match-rules.json demo (plants M1-M11, asserted in
+                        tests/payee-match.test.mjs)
 fixtures/generate-ghosts.mjs  writes the SYNTHETIC ghosts.json / ghosts-issuer.json /
                         ghosts-allowlist.json demo for ghosts + drift (plants G1-G8,
                         asserted in tests/ghosts.test.mjs)
@@ -244,7 +252,7 @@ skill has one.
   transactions against curated exact payee→category rules.
 - CLI includes `check`, `budgets`, `pull`, `sync-config`, `categories`,
   `spot-check`, `anomalies`, `mismatches`, `rules`, `rule-check`,
-  `uncategorized`, `match`, `recategorize`, `assign`, reporting (`pl`,
+  `uncategorized`, `payee-match`, `match`, `recategorize`, `assign`, reporting (`pl`,
   `cashflow`, `balances`, `variance`, `outlook`), `serve`, and `feed-serve`.
 - All ten skills written, including `weekly-checkpoint` and `budget`.
 - Demo mode (`--in fixtures/sample.json`) works end-to-end with no API keys
@@ -264,8 +272,9 @@ skill has one.
   bills+rules, autopay "did it actually post" verification — aggregation core,
   balances, budget-vs-actual, 14-day outlook, budget assignment, Sheets→config
   read-path, and curated `rule-check` are shipped
-- Rules engine, next slices: fuzzy payee matching across merchant variants
-  (`SQ *SHOP` vs `SQ *SHOP #123`) — derive-from-history (`rules`) and exact
-  curated check (`rule-check` + Sheets sync) are shipped
+- Rules engine, next slices: feeding accepted `payee-match` proposals back into
+  the curated rule set — derive-from-history (`rules`), exact curated check
+  (`rule-check` + Sheets sync) and read-only fuzzy proposals (`payee-match`) are
+  shipped
 - Packaging as an installable Claude Code plugin
 - Famdash feed beyond the five v0 kinds (href, live pull) — v0 `feed-serve` is shipped; a public URL still needs Cipher CLEAR

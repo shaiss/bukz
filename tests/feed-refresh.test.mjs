@@ -13,12 +13,17 @@ import {
   DEFAULT_PULL_INTERVAL_HOURS,
   MAX_PULL_INTERVAL_HOURS,
   MS_PER_HOUR,
+  PROVIDER_REFRESH_DISABLED,
+  honorRefreshProvider,
   parsePullIntervalHours,
+  planFeedRefresh,
   pullIntervalMs,
   refreshHoursFor,
   refreshLog,
   startPullRefresh,
 } from '../src/feed/refresh.mjs';
+import { serveRefreshPlan } from '../src/commands/feed-serve.mjs';
+import { CACHE_PATH } from '../src/data.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
 const BIN = resolve(ROOT, 'bin', 'bukz.mjs');
@@ -133,6 +138,28 @@ test('refreshHoursFor: --in / a non-default cache disables the timer', () => {
   }), 0);
 });
 
+test('refreshHoursFor: explicit --in disables refresh even when the path equals the default cache', () => {
+  const cachePath = '/app/data/transactions.json';
+  assert.equal(refreshHoursFor({
+    dataPath: cachePath,
+    envValue: '3',
+    cachePath,
+    explicitIn: true,
+  }), 0);
+  assert.equal(refreshHoursFor({
+    dataPath: cachePath,
+    envValue: undefined,
+    cachePath,
+    explicitIn: true,
+  }), 0);
+  assert.equal(refreshHoursFor({
+    dataPath: cachePath,
+    envValue: '3',
+    cachePath,
+    explicitIn: false,
+  }), 3);
+});
+
 test('refreshLog: counts and booleans only', () => {
   assert.deepEqual(refreshLog({ fetched: 255, total: 4862, mode: 'incremental' }, true), {
     ok: true,
@@ -241,6 +268,34 @@ test('startPullRefresh: a tick in flight is not overlapped', async () => {
   assert.equal(calls, 1);
   assert.deepEqual(logs, [{ ok: true, fetched: 1, total: 5, incremental: false }]);
   handle.stop();
+});
+
+test('startPullRefresh: stop() waits for an in-flight pull', async () => {
+  const clock = createClock();
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  let pullDone = false;
+  const handle = startPullRefresh({
+    intervalHours: 1,
+    pull: () => pending.then((row) => {
+      pullDone = true;
+      return row;
+    }),
+    log: () => {},
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+  });
+  clock.advance(1 * HOUR);
+  await Promise.resolve();
+  let stopDone = false;
+  const stopping = handle.stop().then(() => { stopDone = true; });
+  await Promise.resolve();
+  assert.equal(pullDone, false);
+  assert.equal(stopDone, false);
+  finish({ fetched: 1, total: 1, mode: 'full' });
+  await stopping;
+  assert.equal(pullDone, true);
+  assert.equal(stopDone, true);
 });
 
 test('startPullRefresh: interval 0 is disabled', async () => {
@@ -379,4 +434,204 @@ test('CLI feed-serve rejects a bad pull interval before listening and does not e
   assert.match(res.stderr, /BUKZ_PULL_INTERVAL_HOURS/);
   assert.match(res.stderr, /non-negative integer/);
   assert.equal(res.stderr.includes(planted), false);
+});
+
+function stubProvider(name) {
+  return {
+    name,
+    async fetchTransactions() {
+      return { transactions: [], knowledge: null, deleted: new Set() };
+    },
+  };
+}
+
+test('planFeedRefresh: the serve --provider is the one used for pull', () => {
+  const seen = [];
+  const xero = stubProvider('xero');
+  const plan = planFeedRefresh({
+    explicitIn: false,
+    dataPath: '/app/data/transactions.json',
+    cachePath: '/app/data/transactions.json',
+    envValue: '3',
+    requestedProvider: 'xero',
+    cacheExists: false,
+    getProviderFn: (name) => {
+      seen.push(name);
+      return name === 'xero' ? xero : stubProvider('ynab');
+    },
+  });
+  assert.equal(plan.enabled, true);
+  assert.equal(plan.intervalHours, 3);
+  assert.equal(plan.provider, xero);
+  assert.equal(plan.reason, null);
+  assert.deepEqual(seen, ['xero']);
+});
+
+test('planFeedRefresh: omitting --provider still uses the env/default selection', () => {
+  const seen = [];
+  const plan = planFeedRefresh({
+    explicitIn: false,
+    dataPath: '/app/data/transactions.json',
+    cachePath: '/app/data/transactions.json',
+    envValue: '3',
+    requestedProvider: undefined,
+    cacheExists: false,
+    getProviderFn: (name) => {
+      seen.push(name);
+      return stubProvider(name || 'ynab');
+    },
+  });
+  assert.equal(plan.enabled, true);
+  assert.equal(plan.provider.name, 'ynab');
+  assert.deepEqual(seen, [undefined]);
+});
+
+test('planFeedRefresh: an unknown provider disables refresh and never yields a pull provider', () => {
+  const planted = 'planted-provider-token';
+  const plan = planFeedRefresh({
+    explicitIn: false,
+    dataPath: '/app/data/transactions.json',
+    cachePath: '/app/data/transactions.json',
+    envValue: '3',
+    requestedProvider: planted,
+    cacheExists: false,
+    getProviderFn: (name) => {
+      throw new Error(`Unknown provider "${name}"`);
+    },
+  });
+  assert.equal(plan.enabled, false);
+  assert.equal(plan.intervalHours, 0);
+  assert.equal(plan.provider, null);
+  assert.equal(plan.reason, 'provider');
+  assert.deepEqual(PROVIDER_REFRESH_DISABLED, { ok: false, refresh: false, reason: 'provider' });
+  const line = JSON.stringify(PROVIDER_REFRESH_DISABLED);
+  assert.equal(line.includes(planted), false);
+  assert.equal(line.includes('Unknown provider'), false);
+});
+
+test('planFeedRefresh: a cache from a different provider disables refresh (no cross-write)', () => {
+  const plan = planFeedRefresh({
+    explicitIn: false,
+    dataPath: '/app/data/transactions.json',
+    cachePath: '/app/data/transactions.json',
+    envValue: '3',
+    requestedProvider: 'xero',
+    cacheExists: true,
+    cacheProvider: 'ynab',
+    getProviderFn: (name) => stubProvider(name),
+  });
+  assert.equal(plan.enabled, false);
+  assert.equal(plan.intervalHours, 0);
+  assert.equal(plan.provider, null);
+  assert.equal(plan.reason, 'provider');
+});
+
+test('planFeedRefresh: an existing cache with no provider field is fail-closed', () => {
+  const plan = planFeedRefresh({
+    explicitIn: false,
+    dataPath: '/app/data/transactions.json',
+    cachePath: '/app/data/transactions.json',
+    envValue: '3',
+    requestedProvider: 'ynab',
+    cacheExists: true,
+    cacheProvider: null,
+    getProviderFn: () => stubProvider('ynab'),
+  });
+  assert.equal(plan.enabled, false);
+  assert.equal(plan.provider, null);
+  assert.equal(plan.reason, 'provider');
+});
+
+test('honorRefreshProvider: matching cache provider is honored', () => {
+  const provider = stubProvider('ynab');
+  const honored = honorRefreshProvider({
+    requested: 'ynab',
+    cacheExists: true,
+    cacheProvider: 'ynab',
+    getProviderFn: () => provider,
+  });
+  assert.equal(honored.ok, true);
+  assert.equal(honored.provider, provider);
+});
+
+test('serveRefreshPlan: explicit --in equal to the default cache path disables refresh', () => {
+  const peekFn = () => {
+    throw new Error('peek must not run when --in is set');
+  };
+  const viaRelative = serveRefreshPlan(
+    { in: 'data/transactions.json' },
+    {
+      env: { BUKZ_PULL_INTERVAL_HOURS: '3' },
+      cachePath: CACHE_PATH,
+      cwd: ROOT,
+      getProviderFn: () => stubProvider('ynab'),
+      peekFn,
+    },
+  );
+  assert.equal(viaRelative.dataPath, CACHE_PATH);
+  assert.equal(viaRelative.enabled, false);
+  assert.equal(viaRelative.intervalHours, 0);
+  assert.equal(viaRelative.provider, null);
+
+  const viaAbsolute = serveRefreshPlan(
+    { in: CACHE_PATH },
+    {
+      env: { BUKZ_PULL_INTERVAL_HOURS: '3' },
+      cachePath: CACHE_PATH,
+      cwd: ROOT,
+      getProviderFn: () => stubProvider('ynab'),
+      peekFn,
+    },
+  );
+  assert.equal(viaAbsolute.dataPath, CACHE_PATH);
+  assert.equal(viaAbsolute.enabled, false);
+  assert.equal(viaAbsolute.intervalHours, 0);
+
+  const defaultCache = serveRefreshPlan(
+    {},
+    {
+      env: { BUKZ_PULL_INTERVAL_HOURS: '3' },
+      cachePath: CACHE_PATH,
+      cwd: ROOT,
+      getProviderFn: () => stubProvider('ynab'),
+      peekFn: () => ({ cacheExists: false, cacheProvider: null }),
+    },
+  );
+  assert.equal(defaultCache.dataPath, CACHE_PATH);
+  assert.equal(defaultCache.enabled, true);
+  assert.equal(defaultCache.intervalHours, 3);
+});
+
+test('serveRefreshPlan: --provider is passed through and a mismatch disables refresh', () => {
+  const seen = [];
+  const honored = serveRefreshPlan(
+    { provider: 'xero' },
+    {
+      env: { BUKZ_PULL_INTERVAL_HOURS: '3' },
+      cachePath: CACHE_PATH,
+      cwd: ROOT,
+      getProviderFn: (name) => {
+        seen.push(name);
+        return stubProvider(name);
+      },
+      peekFn: () => ({ cacheExists: false, cacheProvider: null }),
+    },
+  );
+  assert.equal(honored.enabled, true);
+  assert.equal(honored.provider.name, 'xero');
+  assert.deepEqual(seen, ['xero']);
+
+  const mismatched = serveRefreshPlan(
+    { provider: 'xero' },
+    {
+      env: { BUKZ_PULL_INTERVAL_HOURS: '3' },
+      cachePath: CACHE_PATH,
+      cwd: ROOT,
+      getProviderFn: (name) => stubProvider(name),
+      peekFn: () => ({ cacheExists: true, cacheProvider: 'ynab' }),
+    },
+  );
+  assert.equal(mismatched.enabled, false);
+  assert.equal(mismatched.provider, null);
+  assert.equal(mismatched.reason, 'provider');
 });

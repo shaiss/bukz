@@ -5,6 +5,15 @@ export const MAX_PULL_INTERVAL_HOURS = 168;
 export const MS_PER_HOUR = 60 * 60 * 1000;
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
+// Locked shape for the startup line when a configured provider cannot
+// be used for a background pull. Counts/booleans/reason only — no
+// provider names, paths, or error text.
+export const PROVIDER_REFRESH_DISABLED = Object.freeze({
+  ok: false,
+  refresh: false,
+  reason: 'provider',
+});
+
 // Integer hours. Unset or empty uses the default. 0 disables. 1–168 are
 // accepted. The raw value is never echoed — it might have been a secret
 // pasted into the wrong variable.
@@ -38,6 +47,8 @@ export function pullIntervalMs(hours) {
 // only this timer does. Cadence is wall-clock (the next tick is scheduled
 // before the pull starts). A tick already in flight is skipped, so pulls
 // never overlap. Failures are swallowed so the last cache stays in place.
+// stop() waits for an in-flight pull so a cache write cannot land after
+// the caller has closed the HTTP server.
 export function startPullRefresh({
   intervalHours,
   pull,
@@ -47,7 +58,7 @@ export function startPullRefresh({
 } = {}) {
   const hours = intervalHours ?? 0;
   if (!hours) {
-    return { enabled: false, stop() {} };
+    return { enabled: false, async stop() {} };
   }
   if (typeof pull !== 'function') {
     throw new Error('startPullRefresh requires a pull function');
@@ -57,6 +68,7 @@ export function startPullRefresh({
   let timer = null;
   let stopped = false;
   let inFlight = false;
+  let inFlightPromise = null;
 
   function schedule() {
     if (stopped) return;
@@ -70,9 +82,14 @@ export function startPullRefresh({
     return tick();
   }
 
-  async function tick() {
+  function tick() {
     if (stopped || inFlight) return;
     inFlight = true;
+    inFlightPromise = runPull();
+    return inFlightPromise;
+  }
+
+  async function runPull() {
     try {
       const result = await pull();
       log(refreshLog(result, true));
@@ -80,6 +97,7 @@ export function startPullRefresh({
       log(refreshLog(null, false));
     } finally {
       inFlight = false;
+      inFlightPromise = null;
     }
   }
 
@@ -87,12 +105,14 @@ export function startPullRefresh({
 
   return {
     enabled: true,
-    stop() {
+    async stop() {
       stopped = true;
       if (timer != null) {
         clearTimeoutFn(timer);
         timer = null;
       }
+      const pending = inFlightPromise;
+      if (pending) await pending;
     },
   };
 }
@@ -109,11 +129,70 @@ export function refreshLog(result, ok) {
   };
 }
 
-// Default cache only. `--in FILE` is a static snapshot (fixtures) and
-// must not be overwritten by a background pull.
-export function refreshHoursFor({ dataPath, envValue, cachePath } = {}) {
-  if (dataPath !== cachePath) return 0;
+// Default cache only. An explicit `--in` (even when the resolved path
+// equals the default cache) is a static snapshot and must not be
+// overwritten by a background pull.
+export function refreshHoursFor({ dataPath, envValue, cachePath, explicitIn = false } = {}) {
+  if (explicitIn || dataPath !== cachePath) return 0;
   return parsePullIntervalHours(envValue);
+}
+
+// Honor the serve's configured provider for a background pull. If the
+// name is unknown or an existing cache belongs to a different provider,
+// refresh is disabled so we never cross-write. The raw requested name
+// is never echoed.
+export function honorRefreshProvider({
+  requested,
+  cacheExists = false,
+  cacheProvider = null,
+  getProviderFn,
+} = {}) {
+  if (typeof getProviderFn !== 'function') {
+    return { ok: false, provider: null };
+  }
+  let provider;
+  try {
+    provider = getProviderFn(requested);
+  } catch {
+    return { ok: false, provider: null };
+  }
+  if (!provider || typeof provider.fetchTransactions !== 'function' || typeof provider.name !== 'string' || !provider.name) {
+    return { ok: false, provider: null };
+  }
+  if (cacheExists && cacheProvider !== provider.name) {
+    return { ok: false, provider: null };
+  }
+  return { ok: true, provider };
+}
+
+// Combine interval + provider rules into one plan. intervalHours is 0
+// when refresh is disabled for any reason. reason is 'provider' only
+// when the configured provider could not be honored (the case that
+// needs a clear log line). Other disable reasons stay silent.
+export function planFeedRefresh({
+  explicitIn = false,
+  dataPath,
+  envValue,
+  cachePath,
+  requestedProvider,
+  cacheExists = false,
+  cacheProvider = null,
+  getProviderFn,
+} = {}) {
+  const hours = refreshHoursFor({ dataPath, envValue, cachePath, explicitIn });
+  if (!hours) {
+    return { intervalHours: 0, enabled: false, provider: null, reason: null };
+  }
+  const honored = honorRefreshProvider({
+    requested: requestedProvider,
+    cacheExists,
+    cacheProvider,
+    getProviderFn,
+  });
+  if (!honored.ok) {
+    return { intervalHours: 0, enabled: false, provider: null, reason: 'provider' };
+  }
+  return { intervalHours: hours, enabled: true, provider: honored.provider, reason: null };
 }
 
 function defaultRefreshLog(payload) {

@@ -310,11 +310,16 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
   const age = fresh.cacheAge;
   const flags = groupVariance(cache, month);
 
+  const realBills = billsConfigIsReal(bills);
   const items = [
-    cashItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
+    // Cash light and bill coverage both need a real bills config. A balances-only
+    // light is not honest: green would read as an all-clear look-ahead when bills
+    // were not checked, and yellow is defined against bill outflows.
+    realBills
+      ? cashItem({ cache, bills, windowDays, ref, occurredAt, status, age })
+      : null,
     uncategorizedItem({ txns, month, occurredAt, status, age }),
-    // Omitted unless a real bills config is loaded (see billsConfigIsReal).
-    billsConfigIsReal(bills)
+    realBills
       ? billItem({ cache, bills, windowDays, ref, occurredAt, status, age })
       : null,
     fundingItem({ cache, flags, occurredAt, status, age }),
@@ -368,8 +373,9 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
  * the explicit `demo: true` marker (set on every entry of fixtures/bills.json).
  * Any marked entry makes the whole config demo, so a mixed file is never shown
  * as real. A missing, unreadable, or empty config is not real either. The feed
- * omits the bill_coverage item for those, so demo data never reads as a
- * "0 covered, 0 at risk" result.
+ * omits both the bill_coverage item and the cash_outlook light for those, so
+ * demo data never reads as a "0 covered, 0 at risk" result or moves a real
+ * look-ahead light.
  */
 export function billsConfigIsReal(bills) {
   if (!Array.isArray(bills) || bills.length === 0) return false;

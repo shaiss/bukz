@@ -389,12 +389,19 @@ test('wire contract: exact meta key names, integer values, no group labels in ro
   for (const it of items) for (const value of Object.values(it.meta)) assert.equal(typeof value, 'string');
 });
 
-// ---- bill item is omitted unless a real bills config is loaded ----
+// ---- bill item and cash light are omitted unless a real bills config is loaded ----
 
 const hasBillItem = (items) => items.some((i) => i.meta.kind === 'bill_coverage');
+const hasCashItem = (items) => items.some((i) => i.meta.kind === 'cash_outlook');
 const asDemo = (list) => list.map((b) => ({ ...b, demo: true }));
+const otherKindsHold = (items) => {
+  assert.equal(items.every((i) => i.status === 'ok'), true);
+  for (const kind of ['uncategorized', 'budget_funding']) {
+    assert.ok(items.some((i) => i.meta.kind === kind), kind);
+  }
+};
 
-test('bill item: demo-marked config omits it; the shipped fixture is marked', () => {
+test('bill item and cash light: demo-marked config omits both; the shipped fixture is marked', () => {
   const fixture = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
   assert.ok(fixture.length > 0 && fixture.every((b) => b.demo === true));
   assert.equal(billsConfigIsReal(fixture), false);
@@ -402,37 +409,42 @@ test('bill item: demo-marked config omits it; the shipped fixture is marked', ()
   for (const list of [asDemo(bills), fixture]) {
     const { items } = buildFeed({ cache: cacheBase, bills: list, now: NOW, limit: 50 });
     assert.equal(hasBillItem(items), false);
-    assert.equal(items.every((i) => i.status === 'ok'), true);
-    // Other kinds are unchanged.
-    for (const kind of ['cash_outlook', 'uncategorized', 'budget_funding']) {
-      assert.ok(items.some((i) => i.meta.kind === kind), kind);
-    }
+    assert.equal(hasCashItem(items), false);
+    otherKindsHold(items);
   }
   // One marked entry in an otherwise real list makes the config demo.
   const mixed = [...bills.slice(0, 2), { ...bills[2], demo: true }];
   assert.equal(billsConfigIsReal(mixed), false);
-  assert.equal(hasBillItem(buildFeed({ cache: cacheBase, bills: mixed, now: NOW }).items), false);
+  const mixedItems = buildFeed({ cache: cacheBase, bills: mixed, now: NOW }).items;
+  assert.equal(hasBillItem(mixedItems), false);
+  assert.equal(hasCashItem(mixedItems), false);
 });
 
-test('bill item: a real (unmarked) config emits it', () => {
+test('bill item and cash light: a real (unmarked) config emits both, same as before', () => {
   assert.equal(billsConfigIsReal(bills), true);
   // `demo: false` and other falsy values are not the marker.
   assert.equal(billsConfigIsReal(bills.map((b) => ({ ...b, demo: false }))), true);
   const { items } = buildFeed({ cache: cacheBase, bills, now: NOW, limit: 50 });
   assert.equal(hasBillItem(items), true);
   assert.equal(item(items, 'bill_coverage').summary, '3 covered, 1 at risk, over 14 days.');
+  const cash = item(items, 'cash_outlook');
+  assert.equal(cash.summary, 'Overall light is red.');
+  assert.equal(cash.meta.liabilityWatch, 'true');
+  assert.equal(cash.title, 'Cash outlook');
 });
 
-test('bill item: missing, unreadable, empty or malformed config omits it', () => {
+test('bill item and cash light: missing, unreadable, empty or malformed config omits both', () => {
   for (const missing of [undefined, null, [], {}, 'nope', 0]) {
     const { items } = buildFeed({ cache: cacheBase, bills: missing, now: NOW, limit: 50 });
     assert.equal(hasBillItem(items), false, String(missing));
+    assert.equal(hasCashItem(items), false, String(missing));
+    otherKindsHold(items);
   }
   assert.equal(billsConfigIsReal(undefined), false);
   assert.equal(billsConfigIsReal([]), false);
 });
 
-test('feed http: demo, missing and no bills path omit the bill item; a real file emits it', async (t) => {
+test('feed http: demo, missing and no bills path omit bill and cash items; a real file emits both', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'bukz-content-bills-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cachePath = join(dir, 'transactions.json');
@@ -454,8 +466,17 @@ test('feed http: demo, missing and no bills path omit the bill item; a real file
       await new Promise((done) => server.close(done));
     }
   };
-  assert.equal(hasBillItem(await read(demoPath)), false);
-  assert.equal(hasBillItem(await read(join(dir, 'absent.json'))), false);
-  assert.equal(hasBillItem(await read(undefined)), false);
-  assert.equal(hasBillItem(await read(realPath)), true);
+  const demoItems = await read(demoPath);
+  assert.equal(hasBillItem(demoItems), false);
+  assert.equal(hasCashItem(demoItems), false);
+  const absentItems = await read(join(dir, 'absent.json'));
+  assert.equal(hasBillItem(absentItems), false);
+  assert.equal(hasCashItem(absentItems), false);
+  const noPathItems = await read(undefined);
+  assert.equal(hasBillItem(noPathItems), false);
+  assert.equal(hasCashItem(noPathItems), false);
+  const realItems = await read(realPath);
+  assert.equal(hasBillItem(realItems), true);
+  assert.equal(hasCashItem(realItems), true);
+  assert.equal(item(realItems, 'cash_outlook').summary, 'Overall light is red.');
 });

@@ -111,7 +111,11 @@ Feed (read-only; for famdash — not the dashboard)
                   or wrong). Last cache only — never calls YNAB/Xero.
                   No dollar figures in v0. ?amounts=1 is the only future
                   unlock and does not add figures yet. fundedPct is never
-                  emitted. One cash_outlook; light is in the summary only.
+                  emitted. One cash_outlook when a real bills config is
+                  loaded; light is in the summary only. Without a real
+                  bills config the item is omitted, or red only if an
+                  open cash-type account (checking, savings, or cash)
+                  is already overdrawn. Liabilities never trigger it.
                     --port N (default 7801, or BUKZ_FEED_PORT)
                     --host HOST (default 127.0.0.1, or BUKZ_FEED_HOST)
                     --allow-non-loopback

@@ -27,8 +27,9 @@ import {
 const TEST_DIR = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(TEST_DIR, '..');
 const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/sample.json', import.meta.url), 'utf8'));
-// The fixture is marked `demo: true` (the feed omits the bill item for demo configs).
-// Most tests exercise the real-config path, so strip the marker here.
+// The fixture is marked `demo: true` (the feed omits bill coverage and the cash
+// light for demo configs). Most tests exercise the real-config path, so strip
+// the marker here.
 const DEMO_BILLS = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
 const BILLS = DEMO_BILLS.map(({ demo, ...bill }) => bill);
 const FIXTURE_PATH = resolve(ROOT, 'fixtures', 'sample.json');
@@ -238,21 +239,33 @@ test('buildFeed: clear books map to green, covered, and funded', () => {
     ],
   };
   const now = new Date('2026-09-19T12:00:00.000Z');
+  // No real bills: omit the cash light and the bill item rather than a balances-only green.
   const { items } = buildFeed({ cache, bills: [], now, limit: 50 });
-  const cash = items.find((item) => item.meta.kind === 'cash_outlook');
-  assert.match(cash.summary, /Overall light is green/);
-  assert.equal(cash.meta.liabilityWatch, 'false');
-  // No bills configured: the bill item is omitted (covered by tests/feed-content.test.mjs).
+  assert.equal(items.find((item) => item.meta.kind === 'cash_outlook'), undefined);
   assert.equal(items.find((item) => item.meta.kind === 'bill_coverage'), undefined);
   assert.equal(items.find((item) => item.meta.kind === 'budget_funding').meta.band, 'funded');
   assert.equal(items.find((item) => item.meta.kind === 'variance_flag').meta.direction, 'under');
   assert.equal(JSON.stringify(items).includes('5000'), false);
   assertClean(items, cache, []);
 
+  const covered = [{
+    name: 'Quiet Bill',
+    amount: 10,
+    cadence: 'monthly',
+    dayOfMonth: 15,
+    paidFrom: 'Quiet Bank',
+    autopay: 'yes',
+    active: true,
+  }];
+  const withBills = buildFeed({ cache, bills: covered, now, limit: 50 });
+  const cash = withBills.items.find((item) => item.meta.kind === 'cash_outlook');
+  assert.match(cash.summary, /Overall light is green/);
+  assert.equal(cash.meta.liabilityWatch, 'false');
+  assert.equal(withBills.items.find((item) => item.meta.kind === 'bill_coverage').meta.coverage, 'covered');
+  assertClean(withBills.items, cache, covered);
+
   const blind = buildFeed({ cache: { ...cache, accounts: [] }, bills: [], now, limit: 50 });
-  const blindCash = blind.items.find((item) => item.meta.kind === 'cash_outlook');
-  assert.match(blindCash.summary, /Overall light is yellow/);
-  assert.equal(blindCash.meta.liabilityWatch, 'false');
+  assert.equal(blind.items.find((item) => item.meta.kind === 'cash_outlook'), undefined);
   assert.equal(blind.items.find((item) => item.meta.kind === 'bill_coverage'), undefined);
 });
 
@@ -805,4 +818,7 @@ test('help text documents the non-loopback opt-in', () => {
   assert.match(res.stdout, /BUKZ_FEED_ALLOW_NON_LOOPBACK=1/);
   assert.match(res.stdout, /Cipher must CLEAR/);
   assert.match(res.stdout, /does not include secrets/);
+  assert.match(res.stdout, /omitted, or red only if an\s+open cash-type account \(checking, savings, or cash\)\s+is already overdrawn/);
+  assert.match(res.stdout, /Liabilities never trigger it/);
+  assert.equal(res.stdout.includes('One cash_outlook;'), false);
 });

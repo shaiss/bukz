@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { billRisk } from '../src/analysis/bill-risk.mjs';
-import { buildFeed, billsConfigIsReal, leakHits, sensitiveStrings } from '../src/feed/feed.mjs';
+import { buildFeed, billsConfigIsReal, leakHits, liabilityInCopy, sensitiveStrings } from '../src/feed/feed.mjs';
 import { startFeedServer } from '../src/feed/server.mjs';
 
 // Synthetic data only: every label and number below is invented.
@@ -389,12 +389,20 @@ test('wire contract: exact meta key names, integer values, no group labels in ro
   for (const it of items) for (const value of Object.values(it.meta)) assert.equal(typeof value, 'string');
 });
 
-// ---- bill item is omitted unless a real bills config is loaded ----
+// ---- bill item is omitted unless a real bills config is loaded.
+//      cash_outlook without real bills is red only if an open account is already negative. ----
 
 const hasBillItem = (items) => items.some((i) => i.meta.kind === 'bill_coverage');
+const hasCashItem = (items) => items.some((i) => i.meta.kind === 'cash_outlook');
 const asDemo = (list) => list.map((b) => ({ ...b, demo: true }));
+const otherKindsHold = (items) => {
+  assert.equal(items.every((i) => i.status === 'ok'), true);
+  for (const kind of ['uncategorized', 'budget_funding']) {
+    assert.ok(items.some((i) => i.meta.kind === kind), kind);
+  }
+};
 
-test('bill item: demo-marked config omits it; the shipped fixture is marked', () => {
+test('bill item: demo-marked config omits it, and cash stays off when no open account is negative', () => {
   const fixture = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
   assert.ok(fixture.length > 0 && fixture.every((b) => b.demo === true));
   assert.equal(billsConfigIsReal(fixture), false);
@@ -402,37 +410,42 @@ test('bill item: demo-marked config omits it; the shipped fixture is marked', ()
   for (const list of [asDemo(bills), fixture]) {
     const { items } = buildFeed({ cache: cacheBase, bills: list, now: NOW, limit: 50 });
     assert.equal(hasBillItem(items), false);
-    assert.equal(items.every((i) => i.status === 'ok'), true);
-    // Other kinds are unchanged.
-    for (const kind of ['cash_outlook', 'uncategorized', 'budget_funding']) {
-      assert.ok(items.some((i) => i.meta.kind === kind), kind);
-    }
+    assert.equal(hasCashItem(items), false);
+    otherKindsHold(items);
   }
   // One marked entry in an otherwise real list makes the config demo.
   const mixed = [...bills.slice(0, 2), { ...bills[2], demo: true }];
   assert.equal(billsConfigIsReal(mixed), false);
-  assert.equal(hasBillItem(buildFeed({ cache: cacheBase, bills: mixed, now: NOW }).items), false);
+  const mixedItems = buildFeed({ cache: cacheBase, bills: mixed, now: NOW }).items;
+  assert.equal(hasBillItem(mixedItems), false);
+  assert.equal(hasCashItem(mixedItems), false);
 });
 
-test('bill item: a real (unmarked) config emits it', () => {
+test('bill item and cash light: a real (unmarked) config emits both, same as before', () => {
   assert.equal(billsConfigIsReal(bills), true);
   // `demo: false` and other falsy values are not the marker.
   assert.equal(billsConfigIsReal(bills.map((b) => ({ ...b, demo: false }))), true);
   const { items } = buildFeed({ cache: cacheBase, bills, now: NOW, limit: 50 });
   assert.equal(hasBillItem(items), true);
   assert.equal(item(items, 'bill_coverage').summary, '3 covered, 1 at risk, over 14 days.');
+  const cash = item(items, 'cash_outlook');
+  assert.equal(cash.summary, 'Overall light is red.');
+  assert.equal(cash.meta.liabilityWatch, 'true');
+  assert.equal(cash.title, 'Cash outlook');
 });
 
-test('bill item: missing, unreadable, empty or malformed config omits it', () => {
+test('bill item and cash light: missing, unreadable, empty or malformed config omit the bill item and (with non-negative accounts) the cash light', () => {
   for (const missing of [undefined, null, [], {}, 'nope', 0]) {
     const { items } = buildFeed({ cache: cacheBase, bills: missing, now: NOW, limit: 50 });
     assert.equal(hasBillItem(items), false, String(missing));
+    assert.equal(hasCashItem(items), false, String(missing));
+    otherKindsHold(items);
   }
   assert.equal(billsConfigIsReal(undefined), false);
   assert.equal(billsConfigIsReal([]), false);
 });
 
-test('feed http: demo, missing and no bills path omit the bill item; a real file emits it', async (t) => {
+test('feed http: demo, missing and no bills path omit the bill item and (non-negative accounts) the cash light; a real file emits both', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'bukz-content-bills-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cachePath = join(dir, 'transactions.json');
@@ -454,8 +467,156 @@ test('feed http: demo, missing and no bills path omit the bill item; a real file
       await new Promise((done) => server.close(done));
     }
   };
-  assert.equal(hasBillItem(await read(demoPath)), false);
-  assert.equal(hasBillItem(await read(join(dir, 'absent.json'))), false);
-  assert.equal(hasBillItem(await read(undefined)), false);
-  assert.equal(hasBillItem(await read(realPath)), true);
+  const demoItems = await read(demoPath);
+  assert.equal(hasBillItem(demoItems), false);
+  assert.equal(hasCashItem(demoItems), false);
+  const absentItems = await read(join(dir, 'absent.json'));
+  assert.equal(hasBillItem(absentItems), false);
+  assert.equal(hasCashItem(absentItems), false);
+  const noPathItems = await read(undefined);
+  assert.equal(hasBillItem(noPathItems), false);
+  assert.equal(hasCashItem(noPathItems), false);
+  const realItems = await read(realPath);
+  assert.equal(hasBillItem(realItems), true);
+  assert.equal(hasCashItem(realItems), true);
+  assert.equal(item(realItems, 'cash_outlook').summary, 'Overall light is red.');
+});
+
+const withAccounts = (list) => ({ ...cacheBase, accounts: list });
+
+const CARD = 'Example Card Account';
+
+function assertRedCash(items, cache, billsList, extraForbidden = []) {
+  const cash = item(items, 'cash_outlook');
+  assert.equal(cash.title, 'Cash outlook');
+  assert.equal(cash.summary, 'Overall light is red.');
+  assert.equal(cash.meta.liabilityWatch, 'true');
+  assert.equal(cash.meta.kind, 'cash_outlook');
+  assert.deepEqual(Object.keys(cash.meta).sort(), ['cacheAge', 'kind', 'liabilityWatch']);
+  for (const value of Object.values(cash.meta)) assert.equal(typeof value, 'string');
+  // Copy and meta only — ids and occurredAt carry the reference day, which is not a balance.
+  const copy = `${cash.title}\n${cash.summary}\n${JSON.stringify(cash.meta)}`;
+  const forbidden = [
+    FLUSH,
+    SHORT,
+    CLOSED,
+    CARD,
+    'syn-acct-flush',
+    'syn-acct-short',
+    'syn-acct-closed',
+    'syn-acct-card',
+    'checking',
+    'credit_card',
+    'otherLiability',
+    '-40',
+    '-25',
+    '-500',
+    '1000',
+    '$',
+    ...extraForbidden,
+  ];
+  for (const token of forbidden) {
+    assert.equal(copy.includes(token), false, token);
+  }
+  assert.equal(liabilityInCopy(items), false);
+  assert.deepEqual(leakHits(items, sensitiveStrings(cache, billsList)), []);
+}
+
+test('cash light without real bills: red only when an open cash-type account is overdrawn', () => {
+  const openShort = [
+    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+    { id: 'syn-acct-short', name: SHORT, closed: false, balance: -40, type: 'checking' },
+    { id: 'syn-acct-closed', name: CLOSED, closed: true, balance: 500, type: 'checking' },
+  ];
+  const cache = withAccounts(openShort);
+
+  // No bills, multiple open checking accounts, one already overdrawn: red
+  // band only, no names or amounts, bill item omitted.
+  const none = buildFeed({ cache, bills: [], now: NOW, limit: 50 }).items;
+  assert.equal(hasBillItem(none), false);
+  assertRedCash(none, cache, []);
+  otherKindsHold(none);
+
+  // Missing / malformed bills follow the same red-only rule.
+  for (const missing of [undefined, null, {}, 'nope']) {
+    const items = buildFeed({ cache, bills: missing, now: NOW, limit: 50 }).items;
+    assert.equal(hasBillItem(items), false, String(missing));
+    assertRedCash(items, cache, missing);
+  }
+
+  // Demo bills are not read for the light: still red from the already-negative
+  // open account, and the bill item stays omitted.
+  const demo = asDemo(bills);
+  const demoItems = buildFeed({ cache, bills: demo, now: NOW, limit: 50 }).items;
+  assert.equal(hasBillItem(demoItems), false);
+  assertRedCash(demoItems, cache, demo);
+
+  const fixture = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
+  const fixtureItems = buildFeed({ cache, bills: fixture, now: NOW, limit: 50 }).items;
+  assert.equal(hasBillItem(fixtureItems), false);
+  assertRedCash(fixtureItems, cache, fixture);
+
+  // Cash-type (checking, savings, or cash) at exactly 0 is not overdrawn: omit.
+  for (const cashType of ['checking', 'savings', 'cash']) {
+    const zeroCache = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-short', name: SHORT, closed: false, balance: 0, type: cashType },
+    ]);
+    const zeroItems = buildFeed({ cache: zeroCache, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasCashItem(zeroItems), false, cashType);
+    assert.equal(hasBillItem(zeroItems), false, cashType);
+  }
+
+  // Closed overdrawn checking is ignored (open only): omit.
+  const closedCache = withAccounts([
+    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+    { id: 'syn-acct-closed', name: CLOSED, closed: true, balance: -500, type: 'checking' },
+  ]);
+  const closedItems = buildFeed({ cache: closedCache, bills: [], now: NOW, limit: 50 }).items;
+  assert.equal(hasCashItem(closedItems), false);
+  assert.equal(hasBillItem(closedItems), false);
+
+  // An overdrawn savings or cash account gives red (same allowlist).
+  for (const cashType of ['savings', 'cash']) {
+    const shortCache = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-short', name: SHORT, closed: false, balance: -40, type: cashType },
+    ]);
+    const items = buildFeed({ cache: shortCache, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasBillItem(items), false, cashType);
+    assertRedCash(items, shortCache, []);
+  }
+
+  // A carded liability with a negative balance, and no overdrawn cash account,
+  // gives no item. Same for the ghosts-fixture spelling creditCard, and for
+  // otherLiability.
+  for (const liabilityType of ['credit_card', 'creditCard', 'otherLiability']) {
+    const cardShort = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-card', name: CARD, closed: false, balance: -25, type: liabilityType },
+    ]);
+    const items = buildFeed({ cache: cardShort, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasCashItem(items), false, liabilityType);
+    assert.equal(hasBillItem(items), false, liabilityType);
+    const blob = JSON.stringify(items);
+    assert.equal(blob.includes(CARD), false, liabilityType);
+    assert.equal(blob.includes('-25'), false, liabilityType);
+  }
+
+  // Fail closed: an unknown type, or a missing type, that is negative is not cash.
+  for (const badType of ['unknown', undefined, '', 'Checking']) {
+    const badCache = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-short', name: SHORT, closed: false, balance: -40, type: badType },
+    ]);
+    const items = buildFeed({ cache: badCache, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasCashItem(items), false, String(badType));
+    assert.equal(hasBillItem(items), false, String(badType));
+  }
+
+  // Real bills are unchanged: the look-ahead still runs on the original cache.
+  const real = buildFeed({ cache: cacheBase, bills, now: NOW, limit: 50 }).items;
+  assert.equal(item(real, 'cash_outlook').summary, 'Overall light is red.');
+  assert.equal(item(real, 'cash_outlook').meta.liabilityWatch, 'true');
+  assert.equal(item(real, 'bill_coverage').summary, '3 covered, 1 at risk, over 14 days.');
 });

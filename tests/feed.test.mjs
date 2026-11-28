@@ -818,6 +818,7 @@ test('help text documents the non-loopback opt-in', () => {
   assert.match(res.stdout, /BUKZ_FEED_ALLOW_NON_LOOPBACK=1/);
   assert.match(res.stdout, /Cipher must CLEAR/);
   assert.match(res.stdout, /does not include secrets/);
-  assert.match(res.stdout, /omitted, or red only if an\s+open account is already negative/);
+  assert.match(res.stdout, /omitted, or red only if an\s+open cash-type account \(checking, savings, or cash\)\s+is already overdrawn/);
+  assert.match(res.stdout, /Liabilities never trigger it/);
   assert.equal(res.stdout.includes('One cash_outlook;'), false);
 });

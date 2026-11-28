@@ -313,8 +313,8 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
   const realBills = billsConfigIsReal(bills);
   const items = [
     // Without a real bills config, emit cash_outlook only as red when an open
-    // account is already negative. Never green or yellow: those would read as a
-    // look-ahead when bills were not checked.
+    // cash-type account is already overdrawn. Never green or yellow: those would
+    // read as a look-ahead when bills were not checked. Liabilities never trigger it.
     cashItem({ cache, bills, windowDays, ref, occurredAt, status, age, realBills }),
     uncategorizedItem({ txns, month, occurredAt, status, age }),
     realBills
@@ -374,8 +374,8 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
  * as real. A missing, unreadable, or empty config is not real either. The feed
  * omits the bill_coverage item for those, so demo data never reads as a
  * "0 covered, 0 at risk" result. cash_outlook in that case is red only when
- * an open account is already negative; otherwise it is omitted too, so demo
- * bills never move a look-ahead light.
+ * an open cash-type account is already overdrawn; otherwise it is omitted too,
+ * so demo bills and liabilities never move a look-ahead light.
  */
 export function billsConfigIsReal(bills) {
   if (!Array.isArray(bills) || bills.length === 0) return false;
@@ -454,14 +454,26 @@ function varianceItems({ flags, month, occurredAt, status, age }) {
   );
 }
 
-// Red only, and only for an already-negative open account. Closed accounts
-// and missing/non-numeric balances are ignored. Account type is not a filter:
-// same as outlook, every open account is included and the signed balance is
-// used as stored (a credit or liability account that owes is already negative).
-// Used when bills are not real.
+// Cash-type allowlist for the no-real-bills red light only. The YNAB adapter
+// (src/providers/ynab.mjs fetchAccounts) copies `type: a.type` through unchanged.
+// Fixtures in this repo use these exact strings: `checking` and `savings` in
+// fixtures/sample.json (checking also in fixtures/ghosts.json), and `cash` in
+// tests/feed.test.mjs. Match is exact and fail-closed: an unknown or missing
+// type is not cash. Liability spellings seen in fixtures (credit_card in
+// sample.json, creditCard in ghosts.json) are therefore excluded, as is any
+// other type (otherLiability, loans, line of credit, etc.). The real-bills
+// outlook path does not use this list.
+const CASH_ACCOUNT_TYPES = new Set(['checking', 'savings', 'cash']);
+
+// Red only when an open cash-type account is already overdrawn (balance < 0).
+// Closed accounts, liabilities, and missing/non-numeric balances are ignored.
 function currentShortLight(cache) {
   const short = openAccounts(cache).some(
-    (a) => typeof a.balance === 'number' && Number.isFinite(a.balance) && toCents(a.balance) < 0
+    (a) =>
+      CASH_ACCOUNT_TYPES.has(a.type) &&
+      typeof a.balance === 'number' &&
+      Number.isFinite(a.balance) &&
+      toCents(a.balance) < 0
   );
   return short ? 'red' : null;
 }

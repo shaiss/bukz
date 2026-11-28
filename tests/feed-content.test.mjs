@@ -522,7 +522,7 @@ function assertRedCash(items, cache, billsList, extraForbidden = []) {
   assert.deepEqual(leakHits(items, sensitiveStrings(cache, billsList)), []);
 }
 
-test('cash light without real bills: red only when an open account is already negative', () => {
+test('cash light without real bills: red only when an open cash-type account is overdrawn', () => {
   const openShort = [
     { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
     { id: 'syn-acct-short', name: SHORT, closed: false, balance: -40, type: 'checking' },
@@ -530,8 +530,8 @@ test('cash light without real bills: red only when an open account is already ne
   ];
   const cache = withAccounts(openShort);
 
-  // No bills, multiple open accounts, one already negative: red band only,
-  // no names or amounts, bill item omitted.
+  // No bills, multiple open checking accounts, one already overdrawn: red
+  // band only, no names or amounts, bill item omitted.
   const none = buildFeed({ cache, bills: [], now: NOW, limit: 50 }).items;
   assert.equal(hasBillItem(none), false);
   assertRedCash(none, cache, []);
@@ -556,16 +556,18 @@ test('cash light without real bills: red only when an open account is already ne
   assert.equal(hasBillItem(fixtureItems), false);
   assertRedCash(fixtureItems, cache, fixture);
 
-  // An open account at exactly 0 is not negative: omit (no red).
-  const zeroCache = withAccounts([
-    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
-    { id: 'syn-acct-short', name: SHORT, closed: false, balance: 0, type: 'checking' },
-  ]);
-  const zeroItems = buildFeed({ cache: zeroCache, bills: [], now: NOW, limit: 50 }).items;
-  assert.equal(hasCashItem(zeroItems), false);
-  assert.equal(hasBillItem(zeroItems), false);
+  // Cash-type (checking, savings, or cash) at exactly 0 is not overdrawn: omit.
+  for (const cashType of ['checking', 'savings', 'cash']) {
+    const zeroCache = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-short', name: SHORT, closed: false, balance: 0, type: cashType },
+    ]);
+    const zeroItems = buildFeed({ cache: zeroCache, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasCashItem(zeroItems), false, cashType);
+    assert.equal(hasBillItem(zeroItems), false, cashType);
+  }
 
-  // Closed negative accounts are ignored (open only): omit.
+  // Closed overdrawn checking is ignored (open only): omit.
   const closedCache = withAccounts([
     { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
     { id: 'syn-acct-closed', name: CLOSED, closed: true, balance: -500, type: 'checking' },
@@ -574,31 +576,43 @@ test('cash light without real bills: red only when an open account is already ne
   assert.equal(hasCashItem(closedItems), false);
   assert.equal(hasBillItem(closedItems), false);
 
-  // Account type is not a filter (same as outlook): signed balance as stored.
-  // A credit/liability account that owes is already negative and gives red;
-  // a non-negative signed balance on those types does not.
-  const cardShort = withAccounts([
-    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
-    { id: 'syn-acct-card', name: CARD, closed: false, balance: -25, type: 'credit_card' },
-  ]);
-  const cardItems = buildFeed({ cache: cardShort, bills: [], now: NOW, limit: 50 }).items;
-  assert.equal(hasBillItem(cardItems), false);
-  assertRedCash(cardItems, cardShort, [], ['-25', 'syn-acct-card', CARD]);
+  // An overdrawn savings or cash account gives red (same allowlist).
+  for (const cashType of ['savings', 'cash']) {
+    const shortCache = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-short', name: SHORT, closed: false, balance: -40, type: cashType },
+    ]);
+    const items = buildFeed({ cache: shortCache, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasBillItem(items), false, cashType);
+    assertRedCash(items, shortCache, []);
+  }
 
-  const cardOk = withAccounts([
-    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
-    { id: 'syn-acct-card', name: CARD, closed: false, balance: 80, type: 'credit_card' },
-  ]);
-  const cardOkItems = buildFeed({ cache: cardOk, bills: [], now: NOW, limit: 50 }).items;
-  assert.equal(hasCashItem(cardOkItems), false);
+  // A carded liability with a negative balance, and no overdrawn cash account,
+  // gives no item. Same for the ghosts-fixture spelling creditCard, and for
+  // otherLiability.
+  for (const liabilityType of ['credit_card', 'creditCard', 'otherLiability']) {
+    const cardShort = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-card', name: CARD, closed: false, balance: -25, type: liabilityType },
+    ]);
+    const items = buildFeed({ cache: cardShort, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasCashItem(items), false, liabilityType);
+    assert.equal(hasBillItem(items), false, liabilityType);
+    const blob = JSON.stringify(items);
+    assert.equal(blob.includes(CARD), false, liabilityType);
+    assert.equal(blob.includes('-25'), false, liabilityType);
+  }
 
-  const liabilityShort = withAccounts([
-    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
-    { id: 'syn-acct-card', name: CARD, closed: false, balance: -25, type: 'otherLiability' },
-  ]);
-  const liabilityItems = buildFeed({ cache: liabilityShort, bills: [], now: NOW, limit: 50 }).items;
-  assert.equal(hasBillItem(liabilityItems), false);
-  assertRedCash(liabilityItems, liabilityShort, [], ['-25', 'otherLiability']);
+  // Fail closed: an unknown type, or a missing type, that is negative is not cash.
+  for (const badType of ['unknown', undefined, '', 'Checking']) {
+    const badCache = withAccounts([
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-short', name: SHORT, closed: false, balance: -40, type: badType },
+    ]);
+    const items = buildFeed({ cache: badCache, bills: [], now: NOW, limit: 50 }).items;
+    assert.equal(hasCashItem(items), false, String(badType));
+    assert.equal(hasBillItem(items), false, String(badType));
+  }
 
   // Real bills are unchanged: the look-ahead still runs on the original cache.
   const real = buildFeed({ cache: cacheBase, bills, now: NOW, limit: 50 }).items;

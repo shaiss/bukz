@@ -112,6 +112,8 @@ Feed (read-only; for famdash — not the dashboard)
                   No dollar figures in v0. ?amounts=1 is the only future
                   unlock and does not add figures yet. fundedPct is never
                   emitted. One cash_outlook; light is in the summary only.
+                  Logs one counts-only JSON line per 200 (items by status, seal
+                  check names tripped); never values or headers.
                     --port N (default 7801, or BUKZ_FEED_PORT)
                     --host HOST (default 127.0.0.1, or BUKZ_FEED_HOST)
                     --allow-non-loopback

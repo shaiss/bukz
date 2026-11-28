@@ -137,7 +137,17 @@ export function cacheFreshness(pulledAt, now = new Date()) {
   };
 }
 
-export function buildFeed({
+export function buildFeed(opts = {}) {
+  const { items, fetchedAt } = buildFeedDetailed(opts);
+  return { items, fetchedAt };
+}
+
+/**
+ * Same payload as buildFeed plus `diagnostics` for the process log only. The
+ * diagnostics are counts, booleans, and fixed category names — never a matched
+ * value — and never go on the wire.
+ */
+export function buildFeedDetailed({
   cache = null,
   bills = [],
   now = new Date(),
@@ -153,31 +163,78 @@ export function buildFeed({
   const status = usable && fresh.fresh ? 'ok' : 'stub';
 
   let items;
+  let builderError = false;
   try {
     items = usable
       ? itemsFromCache({ cache, bills: Array.isArray(bills) ? bills : [], now, status, fresh, windowDays })
       : placeholderItems(now, 'stub');
   } catch {
+    builderError = true;
     items = placeholderItems(now, 'error');
   }
 
-  const sealed = sealFeed(
-    { items, fetchedAt },
-    sensitiveStrings(usable ? cache : null, bills),
-    now,
-    { amounts: allowAmounts }
-  );
-  return { items: sealed.items.slice(0, cap), fetchedAt };
+  const forbidden = sensitiveStrings(usable ? cache : null, bills);
+  const groups = groupLabels(usable ? cache : null);
+  const hits = leakHits(items, forbidden, { amounts: allowAmounts, groups });
+  const liability = liabilityInCopy(items);
+  const sealed = Boolean(hits.length || liability);
+  const finalItems = (sealed ? placeholderItems(now, 'error') : items).slice(0, cap);
+  return {
+    items: finalItems,
+    fetchedAt,
+    diagnostics: feedDiagnostics({ items: finalItems, hits, liability, sealed, builderError }),
+  };
+}
+
+/** Counts and fixed category names only. Safe for a process log. */
+export function feedDiagnostics({ items, hits = [], liability = false, sealed = false, builderError = false }) {
+  const byStatus = { ok: 0, stub: 0, error: 0 };
+  for (const item of items ?? []) {
+    if (item?.status in byStatus) byStatus[item.status] += 1;
+  }
+  const trips = new Set();
+  let forbiddenHits = 0;
+  for (const hit of hits) {
+    if (LEAK_CATEGORIES.has(hit)) trips.add(hit);
+    else {
+      trips.add('forbidden-string');
+      forbiddenHits += 1;
+    }
+  }
+  if (liability) trips.add('liability-copy');
+  return {
+    items: (items ?? []).length,
+    ok: byStatus.ok,
+    stub: byStatus.stub,
+    error: byStatus.error,
+    sealed,
+    builderError,
+    trips: [...trips].sort(),
+    forbiddenHits,
+  };
 }
 
 /** Replace the payload when it would leak deny-list material. Never echoes the hit. */
-export function sealFeed(payload, forbidden, now = new Date(), { amounts = false } = {}) {
-  const hits = leakHits(payload.items, forbidden, { amounts });
+export function sealFeed(payload, forbidden, now = new Date(), { amounts = false, groups } = {}) {
+  const hits = leakHits(payload.items, forbidden, { amounts, groups });
   if (!hits.length && !liabilityInCopy(payload.items)) return payload;
   return { ...payload, items: placeholderItems(now, 'error') };
 }
 
-export function leakHits(value, forbidden = [], { amounts = false } = {}) {
+// Fixed names for every non-forbidden-string check in leakHits. A hit that is
+// not in this set is a forbidden string; its text is never logged.
+const LEAK_CATEGORIES = new Set([
+  '$',
+  'decimal-amount',
+  'fundedPct',
+  'rta',
+  'email',
+  'phone',
+  'secret-marker',
+  'uuid',
+]);
+
+export function leakHits(value, forbidden = [], { amounts = false, groups } = {}) {
   const blob = typeof value === 'string' ? value : JSON.stringify(value ?? null);
   const hits = [];
   // Dollar figures stay off the wire unless `amounts=1`. fundedPct never ships.
@@ -195,7 +252,11 @@ export function leakHits(value, forbidden = [], { amounts = false } = {}) {
   }
   // Forbid substrings run on a haystack with locked template copy removed —
   // not a weaker deny list: $ / PII / free-text payee|account leaks still hit.
-  const lower = scrubSafeFeedHaystack(blob).toLowerCase();
+  // Group labels the builder itself emitted in the exact variance shape are
+  // masked for this check only (see maskBuilderGroups); every other check above
+  // ran on the unmasked blob.
+  const forbidBlob = typeof value === 'string' ? blob : JSON.stringify(maskBuilderGroups(value, groups) ?? null);
+  const lower = scrubSafeFeedHaystack(forbidBlob).toLowerCase();
   for (const raw of forbidden) {
     const s = String(raw ?? '').trim();
     if (s.length < 4 || /^\d+(\.\d+)?$/.test(s)) continue;
@@ -236,12 +297,52 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function sensitiveStrings(cache, bills) {
-  const groups = new Set(
+/** Category-group labels in the cache: the only labels a variance item may carry. */
+export function groupLabels(cache) {
+  return new Set(
     (cache?.categories ?? [])
       .map((c) => (typeof c?.group === 'string' ? c.group.trim() : ''))
       .filter(Boolean)
   );
+}
+
+// A variance item carries its group label in three builder-owned places: the
+// title (`<group> is over|under`), the id slug, and meta.group. A category,
+// payee, or account name that is only a substring of that label ("Food" in
+// "Food & Dining") must not seal the whole feed. Mask the label, but only when
+// all three fields have exactly the shape varianceItems writes and the label is
+// a real group in the cache. Any other placement of the same text (summary,
+// another meta key, a different title) is left in place and still hits.
+function maskBuilderGroups(value, groups) {
+  const set = groups instanceof Set ? groups : new Set(groups ?? []);
+  if (!set.size || !value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => maskVarianceItem(item, set));
+  if (Array.isArray(value.items)) {
+    return { ...value, items: value.items.map((item) => maskVarianceItem(item, set)) };
+  }
+  return value;
+}
+
+function maskVarianceItem(item, groups) {
+  const meta = item?.meta;
+  if (!meta || meta.kind !== 'variance_flag') return item;
+  const group = meta.group;
+  if (typeof group !== 'string' || !groups.has(group)) return item;
+  if (meta.direction !== 'over' && meta.direction !== 'under') return item;
+  if (item.title !== `${group} is ${meta.direction}`) return item;
+  const m = /^bukz:variance_flag:(\d{4}-\d{2}):(.+)$/.exec(String(item.id ?? ''));
+  if (!m || m[2] !== slug(group)) return item;
+  // `x` is under the 4-char floor, so the masked fields can never match.
+  return {
+    ...item,
+    id: `bukz:variance_flag:${m[1]}:x`,
+    title: `x is ${meta.direction}`,
+    meta: { ...meta, group: 'x' },
+  };
+}
+
+export function sensitiveStrings(cache, bills) {
+  const groups = groupLabels(cache);
   const out = new Set();
   const add = (value) => {
     if (value == null) return;

@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { billRisk } from '../src/analysis/bill-risk.mjs';
-import { buildFeed, leakHits, sensitiveStrings } from '../src/feed/feed.mjs';
+import { buildFeed, billsConfigIsReal, leakHits, sensitiveStrings } from '../src/feed/feed.mjs';
 import { startFeedServer } from '../src/feed/server.mjs';
 
 // Synthetic data only: every label and number below is invented.
@@ -387,4 +387,75 @@ test('wire contract: exact meta key names, integer values, no group labels in ro
   }
   // No numeric meta type anywhere: meta stays string-valued per the FeedItem contract.
   for (const it of items) for (const value of Object.values(it.meta)) assert.equal(typeof value, 'string');
+});
+
+// ---- bill item is omitted unless a real bills config is loaded ----
+
+const hasBillItem = (items) => items.some((i) => i.meta.kind === 'bill_coverage');
+const asDemo = (list) => list.map((b) => ({ ...b, demo: true }));
+
+test('bill item: demo-marked config omits it; the shipped fixture is marked', () => {
+  const fixture = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
+  assert.ok(fixture.length > 0 && fixture.every((b) => b.demo === true));
+  assert.equal(billsConfigIsReal(fixture), false);
+
+  for (const list of [asDemo(bills), fixture]) {
+    const { items } = buildFeed({ cache: cacheBase, bills: list, now: NOW, limit: 50 });
+    assert.equal(hasBillItem(items), false);
+    assert.equal(items.every((i) => i.status === 'ok'), true);
+    // Other kinds are unchanged.
+    for (const kind of ['cash_outlook', 'uncategorized', 'budget_funding']) {
+      assert.ok(items.some((i) => i.meta.kind === kind), kind);
+    }
+  }
+  // One marked entry in an otherwise real list makes the config demo.
+  const mixed = [...bills.slice(0, 2), { ...bills[2], demo: true }];
+  assert.equal(billsConfigIsReal(mixed), false);
+  assert.equal(hasBillItem(buildFeed({ cache: cacheBase, bills: mixed, now: NOW }).items), false);
+});
+
+test('bill item: a real (unmarked) config emits it', () => {
+  assert.equal(billsConfigIsReal(bills), true);
+  // `demo: false` and other falsy values are not the marker.
+  assert.equal(billsConfigIsReal(bills.map((b) => ({ ...b, demo: false }))), true);
+  const { items } = buildFeed({ cache: cacheBase, bills, now: NOW, limit: 50 });
+  assert.equal(hasBillItem(items), true);
+  assert.equal(item(items, 'bill_coverage').summary, '3 covered, 1 at risk, over 14 days.');
+});
+
+test('bill item: missing, unreadable, empty or malformed config omits it', () => {
+  for (const missing of [undefined, null, [], {}, 'nope', 0]) {
+    const { items } = buildFeed({ cache: cacheBase, bills: missing, now: NOW, limit: 50 });
+    assert.equal(hasBillItem(items), false, String(missing));
+  }
+  assert.equal(billsConfigIsReal(undefined), false);
+  assert.equal(billsConfigIsReal([]), false);
+});
+
+test('feed http: demo, missing and no bills path omit the bill item; a real file emits it', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bukz-content-bills-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cachePath = join(dir, 'transactions.json');
+  writeFileSync(cachePath, JSON.stringify(cacheBase));
+  const demoPath = join(dir, 'demo-bills.json');
+  writeFileSync(demoPath, JSON.stringify(asDemo(bills)));
+  const realPath = join(dir, 'real-bills.json');
+  writeFileSync(realPath, JSON.stringify(bills));
+
+  const read = async (billsPath) => {
+    const server = await startFeedServer({ port: 0, dataPath: cachePath, billsPath, apiKey: 'test-content-key', now: () => NOW });
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/api/feed/recent?limit=10`, {
+        headers: { Authorization: 'Bearer test-content-key' },
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()).items;
+    } finally {
+      await new Promise((done) => server.close(done));
+    }
+  };
+  assert.equal(hasBillItem(await read(demoPath)), false);
+  assert.equal(hasBillItem(await read(join(dir, 'absent.json'))), false);
+  assert.equal(hasBillItem(await read(undefined)), false);
+  assert.equal(hasBillItem(await read(realPath)), true);
 });

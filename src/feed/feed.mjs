@@ -313,7 +313,10 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
   const items = [
     cashItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
     uncategorizedItem({ txns, month, occurredAt, status, age }),
-    billItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
+    // Omitted unless a real bills config is loaded (see billsConfigIsReal).
+    billsConfigIsReal(bills)
+      ? billItem({ cache, bills, windowDays, ref, occurredAt, status, age })
+      : null,
     fundingItem({ cache, flags, occurredAt, status, age }),
     // Variance rows stay over|under only; at-plan groups appear in the rollup count.
     ...varianceItems({ flags: flags.filter((f) => f.direction !== 'on'), month, occurredAt, status, age }),
@@ -358,6 +361,19 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
       cacheAge: age,
     },
   });
+}
+
+/**
+ * A bills config is "real" when it is a non-empty list and no entry carries
+ * the explicit `demo: true` marker (set on every entry of fixtures/bills.json).
+ * Any marked entry makes the whole config demo, so a mixed file is never shown
+ * as real. A missing, unreadable, or empty config is not real either. The feed
+ * omits the bill_coverage item for those, so demo data never reads as a
+ * "0 covered, 0 at risk" result.
+ */
+export function billsConfigIsReal(bills) {
+  if (!Array.isArray(bills) || bills.length === 0) return false;
+  return !bills.some((bill) => bill && bill.demo === true);
 }
 
 function billItem({ cache, bills, windowDays, ref, occurredAt, status, age }) {

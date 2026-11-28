@@ -6,7 +6,8 @@
     "dayOfMonth": 10,
     "paidFrom": "Demo Checking",
     "autopay": "yes",
-    "active": true
+    "active": true,
+    "demo": true
   },
   {
     "name": "Streaming Service",
@@ -15,7 +16,8 @@
     "dayOfMonth": 15,
     "paidFrom": "Demo Checking",
     "autopay": "yes",
-    "active": true
+    "active": true,
+    "demo": true
   },
   {
     "name": "City Water",
@@ -24,7 +26,8 @@
     "dayOfMonth": 12,
     "paidFrom": "Demo Credit Card",
     "autopay": "yes",
-    "active": true
+    "active": true,
+    "demo": true
   },
   {
     "name": "Property Tax",
@@ -34,7 +37,8 @@
     "dayOfMonth": 15,
     "paidFrom": "Demo Savings",
     "autopay": "no",
-    "active": true
+    "active": true,
+    "demo": true
   },
   {
     "name": "RV Insurance",
@@ -45,7 +49,8 @@
     "paidFrom": "Demo Checking",
     "autopay": "no",
     "active": true,
-    "notes": "Amount varies — confirm at renewal (due outside both windows)"
+    "notes": "Amount varies — confirm at renewal (due outside both windows)",
+    "demo": true
   },
   {
     "name": "Legacy Hosting",
@@ -55,6 +60,7 @@
     "paidFrom": "First National (closed)",
     "autopay": "yes",
     "active": true,
-    "notes": "Deliberately unmatched account — glossary drift example"
+    "notes": "Deliberately unmatched account — glossary drift example",
+    "demo": true
   }
 ]

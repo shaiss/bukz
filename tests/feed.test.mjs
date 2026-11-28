@@ -27,7 +27,10 @@ import {
 const TEST_DIR = fileURLToPath(new URL('.', import.meta.url));
 const ROOT = resolve(TEST_DIR, '..');
 const FIXTURE = JSON.parse(readFileSync(new URL('../fixtures/sample.json', import.meta.url), 'utf8'));
-const BILLS = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
+// The fixture is marked `demo: true` (the feed omits the bill item for demo configs).
+// Most tests exercise the real-config path, so strip the marker here.
+const DEMO_BILLS = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
+const BILLS = DEMO_BILLS.map(({ demo, ...bill }) => bill);
 const FIXTURE_PATH = resolve(ROOT, 'fixtures', 'sample.json');
 const BILLS_PATH = resolve(ROOT, 'fixtures', 'bills.json');
 const FRESH = new Date('2026-07-05T12:00:00.000Z');
@@ -239,8 +242,8 @@ test('buildFeed: clear books map to green, covered, and funded', () => {
   const cash = items.find((item) => item.meta.kind === 'cash_outlook');
   assert.match(cash.summary, /Overall light is green/);
   assert.equal(cash.meta.liabilityWatch, 'false');
-  assert.equal(items.find((item) => item.meta.kind === 'bill_coverage').meta.coverage, 'covered');
-  assert.equal(items.find((item) => item.meta.kind === 'bill_coverage').meta.windowDays, '14');
+  // No bills configured: the bill item is omitted (covered by tests/feed-content.test.mjs).
+  assert.equal(items.find((item) => item.meta.kind === 'bill_coverage'), undefined);
   assert.equal(items.find((item) => item.meta.kind === 'budget_funding').meta.band, 'funded');
   assert.equal(items.find((item) => item.meta.kind === 'variance_flag').meta.direction, 'under');
   assert.equal(JSON.stringify(items).includes('5000'), false);
@@ -250,7 +253,7 @@ test('buildFeed: clear books map to green, covered, and funded', () => {
   const blindCash = blind.items.find((item) => item.meta.kind === 'cash_outlook');
   assert.match(blindCash.summary, /Overall light is yellow/);
   assert.equal(blindCash.meta.liabilityWatch, 'false');
-  assert.equal(blind.items.find((item) => item.meta.kind === 'bill_coverage').meta.coverage, 'watch');
+  assert.equal(blind.items.find((item) => item.meta.kind === 'bill_coverage'), undefined);
 });
 
 test('buildFeed: amounts=1 does not unlock fundedPct or dollar figures in v0 kinds', () => {

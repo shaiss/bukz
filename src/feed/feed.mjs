@@ -312,12 +312,10 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
 
   const realBills = billsConfigIsReal(bills);
   const items = [
-    // Cash light and bill coverage both need a real bills config. A balances-only
-    // light is not honest: green would read as an all-clear look-ahead when bills
-    // were not checked, and yellow is defined against bill outflows.
-    realBills
-      ? cashItem({ cache, bills, windowDays, ref, occurredAt, status, age })
-      : null,
+    // Without a real bills config, emit cash_outlook only as red when an open
+    // account is already negative. Never green or yellow: those would read as a
+    // look-ahead when bills were not checked.
+    cashItem({ cache, bills, windowDays, ref, occurredAt, status, age, realBills }),
     uncategorizedItem({ txns, month, occurredAt, status, age }),
     realBills
       ? billItem({ cache, bills, windowDays, ref, occurredAt, status, age })
@@ -329,8 +327,9 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
   return items.filter(Boolean);
 }
 
-function cashItem({ cache, bills, windowDays, ref, occurredAt, status, age }) {
-  const light = cashLight(cache, bills, windowDays);
+function cashItem({ cache, bills, windowDays, ref, occurredAt, status, age, realBills = true }) {
+  const light = realBills ? cashLight(cache, bills, windowDays) : currentShortLight(cache);
+  if (!light) return null;
   return feedItem({
     id: `bukz:cash_outlook:${ref}`,
     title: CASH_TITLE,
@@ -373,9 +372,10 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
  * the explicit `demo: true` marker (set on every entry of fixtures/bills.json).
  * Any marked entry makes the whole config demo, so a mixed file is never shown
  * as real. A missing, unreadable, or empty config is not real either. The feed
- * omits both the bill_coverage item and the cash_outlook light for those, so
- * demo data never reads as a "0 covered, 0 at risk" result or moves a real
- * look-ahead light.
+ * omits the bill_coverage item for those, so demo data never reads as a
+ * "0 covered, 0 at risk" result. cash_outlook in that case is red only when
+ * an open account is already negative; otherwise it is omitted too, so demo
+ * bills never move a look-ahead light.
  */
 export function billsConfigIsReal(bills) {
   if (!Array.isArray(bills) || bills.length === 0) return false;
@@ -452,6 +452,15 @@ function varianceItems({ flags, month, occurredAt, status, age }) {
       },
     })
   );
+}
+
+// Red only, and only for an already-negative open account. Closed accounts
+// and missing/non-numeric balances are ignored. Used when bills are not real.
+function currentShortLight(cache) {
+  const short = openAccounts(cache).some(
+    (a) => typeof a.balance === 'number' && Number.isFinite(a.balance) && toCents(a.balance) < 0
+  );
+  return short ? 'red' : null;
 }
 
 function cashLight(cache, bills, windowDays) {

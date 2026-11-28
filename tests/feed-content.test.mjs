@@ -389,7 +389,8 @@ test('wire contract: exact meta key names, integer values, no group labels in ro
   for (const it of items) for (const value of Object.values(it.meta)) assert.equal(typeof value, 'string');
 });
 
-// ---- bill item and cash light are omitted unless a real bills config is loaded ----
+// ---- bill item is omitted unless a real bills config is loaded.
+//      cash_outlook without real bills is red only if an open account is already negative. ----
 
 const hasBillItem = (items) => items.some((i) => i.meta.kind === 'bill_coverage');
 const hasCashItem = (items) => items.some((i) => i.meta.kind === 'cash_outlook');
@@ -401,7 +402,7 @@ const otherKindsHold = (items) => {
   }
 };
 
-test('bill item and cash light: demo-marked config omits both; the shipped fixture is marked', () => {
+test('bill item: demo-marked config omits it, and cash stays off when no open account is negative', () => {
   const fixture = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
   assert.ok(fixture.length > 0 && fixture.every((b) => b.demo === true));
   assert.equal(billsConfigIsReal(fixture), false);
@@ -433,7 +434,7 @@ test('bill item and cash light: a real (unmarked) config emits both, same as bef
   assert.equal(cash.title, 'Cash outlook');
 });
 
-test('bill item and cash light: missing, unreadable, empty or malformed config omits both', () => {
+test('bill item and cash light: missing, unreadable, empty or malformed config omit the bill item and (with non-negative accounts) the cash light', () => {
   for (const missing of [undefined, null, [], {}, 'nope', 0]) {
     const { items } = buildFeed({ cache: cacheBase, bills: missing, now: NOW, limit: 50 });
     assert.equal(hasBillItem(items), false, String(missing));
@@ -444,7 +445,7 @@ test('bill item and cash light: missing, unreadable, empty or malformed config o
   assert.equal(billsConfigIsReal([]), false);
 });
 
-test('feed http: demo, missing and no bills path omit bill and cash items; a real file emits both', async (t) => {
+test('feed http: demo, missing and no bills path omit the bill item and (non-negative accounts) the cash light; a real file emits both', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'bukz-content-bills-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cachePath = join(dir, 'transactions.json');
@@ -479,4 +480,89 @@ test('feed http: demo, missing and no bills path omit bill and cash items; a rea
   assert.equal(hasBillItem(realItems), true);
   assert.equal(hasCashItem(realItems), true);
   assert.equal(item(realItems, 'cash_outlook').summary, 'Overall light is red.');
+});
+
+const withAccounts = (list) => ({ ...cacheBase, accounts: list });
+
+function assertRedCash(items, cache, billsList) {
+  const cash = item(items, 'cash_outlook');
+  assert.equal(cash.title, 'Cash outlook');
+  assert.equal(cash.summary, 'Overall light is red.');
+  assert.equal(cash.meta.liabilityWatch, 'true');
+  assert.equal(cash.meta.kind, 'cash_outlook');
+  assert.deepEqual(Object.keys(cash.meta).sort(), ['cacheAge', 'kind', 'liabilityWatch']);
+  // Copy and meta only — ids and occurredAt carry the reference day, which is not a balance.
+  const copy = `${cash.title}
+${cash.summary}
+${JSON.stringify(cash.meta)}`;
+  const forbidden = [
+    FLUSH,
+    SHORT,
+    CLOSED,
+    'syn-acct-flush',
+    'syn-acct-short',
+    'syn-acct-closed',
+    '-40',
+    '-500',
+    '1000',
+    '$',
+  ];
+  for (const token of forbidden) {
+    assert.equal(copy.includes(token), false, token);
+  }
+  assert.deepEqual(leakHits(items, sensitiveStrings(cache, billsList)), []);
+}
+
+test('cash light without real bills: red only when an open account is already negative', () => {
+  const openShort = [
+    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+    { id: 'syn-acct-short', name: SHORT, closed: false, balance: -40, type: 'checking' },
+    { id: 'syn-acct-closed', name: CLOSED, closed: true, balance: 500, type: 'checking' },
+  ];
+  const cache = withAccounts(openShort);
+
+  // No bills: red band only, no names or amounts, bill item omitted.
+  const none = buildFeed({ cache, bills: [], now: NOW, limit: 50 }).items;
+  assert.equal(hasBillItem(none), false);
+  assertRedCash(none, cache, []);
+  otherKindsHold(none);
+
+  // Missing / malformed bills follow the same red-only rule.
+  for (const missing of [undefined, null, {}, 'nope']) {
+    const items = buildFeed({ cache, bills: missing, now: NOW, limit: 50 }).items;
+    assert.equal(hasBillItem(items), false, String(missing));
+    assertRedCash(items, cache, missing);
+  }
+
+  // Demo bills are not read for the light: still red from the already-negative
+  // open account, and the bill item stays omitted.
+  const demo = asDemo(bills);
+  const demoItems = buildFeed({ cache, bills: demo, now: NOW, limit: 50 }).items;
+  assert.equal(hasBillItem(demoItems), false);
+  assertRedCash(demoItems, cache, demo);
+
+  const fixture = JSON.parse(readFileSync(new URL('../fixtures/bills.json', import.meta.url), 'utf8'));
+  const fixtureItems = buildFeed({ cache, bills: fixture, now: NOW, limit: 50 }).items;
+  assert.equal(hasBillItem(fixtureItems), false);
+  assertRedCash(fixtureItems, cache, fixture);
+
+  // All open accounts non-negative (including a closed negative account): omit.
+  const closedShort = [
+    { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+    { id: 'syn-acct-short', name: SHORT, closed: false, balance: 0, type: 'checking' },
+    { id: 'syn-acct-closed', name: CLOSED, closed: true, balance: -500, type: 'checking' },
+  ];
+  const closedCache = withAccounts(closedShort);
+  for (const list of [[], asDemo(bills)]) {
+    const items = buildFeed({ cache: closedCache, bills: list, now: NOW, limit: 50 }).items;
+    assert.equal(hasCashItem(items), false);
+    assert.equal(hasBillItem(items), false);
+    otherKindsHold(items);
+  }
+
+  // Real bills are unchanged: the look-ahead still runs on the original cache.
+  const real = buildFeed({ cache: cacheBase, bills, now: NOW, limit: 50 }).items;
+  assert.equal(item(real, 'cash_outlook').summary, 'Overall light is red.');
+  assert.equal(item(real, 'cash_outlook').meta.liabilityWatch, 'true');
+  assert.equal(item(real, 'bill_coverage').summary, '3 covered, 1 at risk, over 14 days.');
 });

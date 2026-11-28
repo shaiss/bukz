@@ -226,10 +226,9 @@ export function scrubSafeFeedHaystack(blob) {
   for (const phrase of FEED_SAFE_PHRASES) {
     s = s.replaceAll(new RegExp(escapeRegExp(phrase), 'gi'), ' ');
   }
-  // Variance titles are `${group} is over|under|on plan` — scrub only that locked suffix.
+  // Variance titles are `${group} is over|under` — scrub only that locked suffix.
   s = s.replace(/ is over\b/gi, ' ');
   s = s.replace(/ is under\b/gi, ' ');
-  s = s.replace(/ is on plan\b/gi, ' ');
   // Count templates: exact shape only, digits required.
   s = s.replace(/\b\d+ rows? this month (?:has|have) no category\./gi, ' ');
   s = s.replace(/\b\d+ covered, \d+ at risk, over \d+ days\./gi, ' ');
@@ -240,7 +239,7 @@ export function scrubSafeFeedHaystack(blob) {
   }
   // Meta / item keys only (quoted key form).
   s = s.replace(
-    /"(kind|count|month|coverage|band|direction|group|source|title|summary|status|id|meta|items|fetchedAt|occurredAt|coveredCount|atRiskCount|uncheckedCount|overGroups|underGroups|onGroups)"\s*:/gi,
+    /"(kind|count|month|coverage|band|direction|group|source|title|summary|status|id|meta|items|fetchedAt|occurredAt|coveredCount|atRiskCount|overGroups|underGroups|onGroups)"\s*:/gi,
     ' '
   );
   // Ids / occurredAt / meta.month are expected structural dates, not payee leaks.
@@ -316,7 +315,8 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
     uncategorizedItem({ txns, month, occurredAt, status, age }),
     billItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
     fundingItem({ cache, flags, occurredAt, status, age }),
-    ...varianceItems({ flags, month, occurredAt, status, age }),
+    // Variance rows stay over|under only; at-plan groups appear in the rollup count.
+    ...varianceItems({ flags: flags.filter((f) => f.direction !== 'on'), month, occurredAt, status, age }),
   ];
   return items.filter(Boolean);
 }
@@ -377,7 +377,6 @@ function billItem({ cache, bills, windowDays, ref, occurredAt, status, age }) {
       windowDays: String(windowDays),
       coveredCount: risk?.covered,
       atRiskCount: risk?.atRisk,
-      uncheckedCount: risk?.unchecked,
       cacheAge: age,
     },
   });
@@ -419,7 +418,7 @@ function varianceItems({ flags, month, occurredAt, status, age }) {
   return flags.map((flag) =>
     feedItem({
       id: `bukz:variance_flag:${month}:${slug(flag.group)}`,
-      title: flag.direction === 'on' ? `${flag.group} is on plan` : `${flag.group} is ${flag.direction}`,
+      title: `${flag.group} is ${flag.direction}`,
       summary: 'Category group compared with its plan.',
       occurredAt,
       status,

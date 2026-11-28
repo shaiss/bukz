@@ -118,13 +118,14 @@ test('bill_coverage item: counts in copy and meta, no names or amounts', () => {
   assert.equal(b.meta.coverage, 'short');
   assert.equal(b.meta.coveredCount, '3');
   assert.equal(b.meta.atRiskCount, '1');
-  assert.equal(b.meta.uncheckedCount, '3');
+  assert.equal(b.meta.uncheckedCount, undefined);
+  assert.deepEqual(Object.keys(b.meta).sort(), ['atRiskCount', 'cacheAge', 'coverage', 'coveredCount', 'kind', 'windowDays']);
   assert.equal(b.meta.windowDays, '14');
   assert.equal(b.id, `bukz:bill_coverage:${REF}`);
   assert.equal(b.occurredAt, `${REF}T00:00:00.000Z`);
 });
 
-test('budget_funding rolls up group over/under/on; variance rows keep an on band', () => {
+test('budget_funding rolls up group over/under/on; variance rows stay over|under', () => {
   const groups = [
     ['syn-over', 'Example Over Category', 'Example Group Over', 40, 60], // budget 40, spent 60
     ['syn-under', 'Example Under Category', 'Example Group Under', 100, 20],
@@ -170,11 +171,11 @@ test('budget_funding rolls up group over/under/on; variance rows keep an on band
     [
       ['Example Group Over', 'over', 'Example Group Over is over'],
       ['Example Group Under', 'under', 'Example Group Under is under'],
-      ['Example Group On', 'on', 'Example Group On is on plan'],
     ],
   );
-  // The empty group is not "on plan".
-  assert.equal(flags.some((i) => i.meta.group === 'Example Group Empty'), false);
+  // At-plan and empty groups get no variance row; the on group is only in the rollup count.
+  assert.equal(flags.some((i) => i.meta.group === 'Example Group Empty' || i.meta.group === 'Example Group On'), false);
+  assert.ok(flags.every((i) => i.meta.direction === 'over' || i.meta.direction === 'under'));
   assert.ok(items.every((i) => i.status === 'ok'));
   assert.equal(items.some((i) => /not available yet/.test(i.title)), false);
 });
@@ -351,4 +352,39 @@ test('feed http: the response carries pulledAt next to fetchedAt', async (t) => 
   assert.ok(body.items.every((i) => i.status === 'ok'));
   assert.equal(item(body.items, 'bill_coverage').summary, '3 covered, 1 at risk, over 14 days.');
   assert.equal(JSON.stringify(body).includes('test-content-key'), false);
+});
+
+test('wire contract: exact meta key names, integer values, no group labels in rollup meta', () => {
+  const groupsCache = {
+    ...cacheBase,
+    categories: [{ id: 'syn-cat-1', name: 'Example Spending', group: 'Example Group One' }],
+  };
+  const { items } = buildFeed({ cache: groupsCache, bills, now: NOW, limit: 50 });
+  const isIntString = (v) => typeof v === 'string' && /^\d+$/.test(v) && Number.isInteger(Number(v));
+
+  const b = item(items, 'bill_coverage');
+  assert.ok(Object.hasOwn(b.meta, 'coveredCount') && Object.hasOwn(b.meta, 'atRiskCount'));
+  assert.ok(isIntString(b.meta.coveredCount) && isIntString(b.meta.atRiskCount));
+
+  const f = item(items, 'budget_funding');
+  for (const key of ['overGroups', 'underGroups', 'onGroups']) {
+    assert.ok(Object.hasOwn(f.meta, key), key);
+    assert.ok(isIntString(f.meta[key]), key);
+  }
+
+  const v = items.filter((i) => i.meta.kind === 'variance_flag');
+  assert.ok(v.length >= 1);
+  for (const row of v) {
+    assert.ok(Object.hasOwn(row.meta, 'direction'));
+    assert.ok(row.meta.direction === 'over' || row.meta.direction === 'under');
+  }
+
+  // No group label (or any label) appears in the bill or rollup meta, or in the rollup copy.
+  const labels = ['Example Group One', 'Example Spending', FLUSH, SHORT];
+  for (const it of [b, f]) {
+    const text = JSON.stringify([it.meta, it.title, it.summary]);
+    for (const label of labels) assert.equal(text.includes(label), false, label);
+  }
+  // No numeric meta type anywhere: meta stays string-valued per the FeedItem contract.
+  for (const it of items) for (const value of Object.values(it.meta)) assert.equal(typeof value, 'string');
 });

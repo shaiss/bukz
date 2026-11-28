@@ -96,7 +96,9 @@ test('billRisk: each paying account is evaluated on its own (short flags, flush 
 
 test('billRisk: same-day bills are walked smallest first, and a bill needs the balance on its own date', () => {
   const acct = [{ id: 'a', name: 'Example Acct', closed: false, balance: 100, type: 'checking' }];
-  const sameDay = [bill('Example X', 60, 22, 'Example Acct'), bill('Example Y', 50, 22, 'Example Acct')];
+  // Listed larger first: smallest-first pays 40 then 110 (1 covered, 1 at risk).
+  // Config order / largest first would pay 110 then 40 (0 covered, 2 at risk).
+  const sameDay = [bill('Example X', 110, 22, 'Example Acct'), bill('Example Y', 40, 22, 'Example Acct')];
   assert.deepEqual(billRisk(txns, acct, sameDay), { covered: 1, atRisk: 1, unchecked: 0 });
   // Exactly enough is covered.
   const exact = [bill('Example X', 60, 22, 'Example Acct'), bill('Example Y', 40, 22, 'Example Acct')];
@@ -106,6 +108,19 @@ test('billRisk: same-day bills are walked smallest first, and a bill needs the b
   assert.deepEqual(billRisk(txns, acct, weekly), { covered: 0, atRisk: 1, unchecked: 0 });
   // Nothing due: nothing counted.
   assert.deepEqual(billRisk(txns, acct, []), { covered: 0, atRisk: 0, unchecked: 0 });
+});
+
+test('billRisk: a blank or non-numeric amount is unchecked, not covered', () => {
+  const acct = [{ id: 'a', name: 'Example Acct', closed: false, balance: 100, type: 'checking' }];
+  const due = (amount, extra = {}) => bill('Example V', amount, 22, 'Example Acct', extra);
+  for (const amount of ['', '  ', null, undefined, Number.NaN, 'not-a-number']) {
+    assert.deepEqual(billRisk(txns, acct, [due(amount)]), { covered: 0, atRisk: 0, unchecked: 1 }, String(amount));
+  }
+  // A numeric string still counts; zero is a usable amount and is covered.
+  assert.deepEqual(billRisk(txns, acct, [due('25')]), { covered: 1, atRisk: 0, unchecked: 0 });
+  assert.deepEqual(billRisk(txns, acct, [due(0)]), { covered: 1, atRisk: 0, unchecked: 0 });
+  // Mixed with a real bill: the blank one stays unchecked and does not change the other.
+  assert.deepEqual(billRisk(txns, acct, [due(''), due(25)]), { covered: 1, atRisk: 0, unchecked: 1 });
 });
 
 test('bill_coverage item: counts in copy and meta, no names or amounts', () => {
@@ -123,6 +138,29 @@ test('bill_coverage item: counts in copy and meta, no names or amounts', () => {
   assert.equal(b.meta.windowDays, '14');
   assert.equal(b.id, `bukz:bill_coverage:${REF}`);
   assert.equal(b.occurredAt, `${REF}T00:00:00.000Z`);
+});
+
+test('bill_coverage title and band follow bill counts, not an unrelated overdrawn account', () => {
+  const coveredBill = [bill('Example Bill C', 200, 23, FLUSH)];
+  const cache = {
+    ...cacheBase,
+    accounts: [
+      { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+      { id: 'syn-acct-card', name: 'Example Card', closed: false, balance: -400, type: 'credit_card' },
+      { id: 'syn-acct-over', name: 'Example Overdrawn', closed: false, balance: -50, type: 'checking' },
+    ],
+  };
+  const { items } = buildFeed({ cache, bills: coveredBill, now: NOW, limit: 50 });
+  const b = item(items, 'bill_coverage');
+  assert.equal(b.summary, '1 covered, 0 at risk, over 14 days.');
+  assert.equal(b.meta.coverage, 'covered');
+  assert.equal(b.meta.atRiskCount, '0');
+  assert.equal(b.meta.coveredCount, '1');
+  assert.equal(b.title, 'Scheduled bills look covered');
+  const cash = item(items, 'cash_outlook');
+  assert.match(cash.summary, /Overall light is red/);
+  assert.equal(JSON.stringify(items).includes('Example Card'), false);
+  assert.equal(JSON.stringify(items).includes('Example Overdrawn'), false);
 });
 
 test('budget_funding rolls up group over/under/on; variance rows stay over|under', () => {
@@ -325,6 +363,19 @@ test('pulledAt is its own envelope field; occurredAt stays the newest transactio
     assert.equal('pulledAt' in none, false);
   }
   assert.equal('pulledAt' in buildFeed({ cache: null, now: NOW }), false);
+
+  // Placeholder responses omit pulledAt even when the cache has a timestamp.
+  const empty = buildFeed({ cache: { ...cacheBase, transactions: [] }, bills, now: NOW, limit: 50 });
+  assert.ok(empty.items.some((i) => i.id === 'bukz:cash_outlook:stub'));
+  assert.equal('pulledAt' in empty, false);
+  const undated = buildFeed({
+    cache: { ...cacheBase, transactions: cacheBase.transactions.map((t) => ({ ...t, date: null })) },
+    bills,
+    now: NOW,
+    limit: 50,
+  });
+  assert.ok(undated.items.some((i) => i.id === 'bukz:cash_outlook:stub'));
+  assert.equal('pulledAt' in undated, false);
 });
 
 test('feed http: the response carries pulledAt next to fetchedAt', async (t) => {
@@ -430,6 +481,15 @@ test('bill item: missing, unreadable, empty or malformed config omits it', () =>
   }
   assert.equal(billsConfigIsReal(undefined), false);
   assert.equal(billsConfigIsReal([]), false);
+  // Fail closed: null, non-object, empty, or unschedulable entries omit the item.
+  for (const bad of [[null], [undefined], [{}], ['monthly'], [[]], [bills[0], null], [{ name: 'Example Z', amount: 10 }], [{ cadence: 'weekly' }], [{ cadence: 'annual', dayOfMonth: 20 }]]) {
+    assert.equal(billsConfigIsReal(bad), false, JSON.stringify(bad));
+    assert.equal(hasBillItem(buildFeed({ cache: cacheBase, bills: bad, now: NOW, limit: 50 }).items), false);
+  }
+  // A well-formed bill with a missing amount is still a real config (counts as unchecked, not omitted).
+  const variable = [{ ...bills[0], amount: null }];
+  assert.equal(billsConfigIsReal(variable), true);
+  assert.equal(hasBillItem(buildFeed({ cache: cacheBase, bills: variable, now: NOW, limit: 50 }).items), true);
 });
 
 test('feed http: demo, missing and no bills path omit the bill item; a real file emits it', async (t) => {

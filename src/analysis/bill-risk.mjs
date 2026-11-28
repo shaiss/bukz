@@ -34,8 +34,8 @@ export function billRisk(transactions, accounts = [], bills = [], { days = 14 } 
     if (!dates.length) return;
     dueBills.add(index);
     const account = bill.paidFrom ? open.get(bill.paidFrom) : null;
-    const amount = Number(bill.amount);
-    if (!account || bill.amount == null || !Number.isFinite(amount) || !Number.isFinite(Number(account.balance))) {
+    const amount = usableAmount(bill.amount);
+    if (!account || amount == null || !Number.isFinite(Number(account.balance))) {
       unchecked.add(index);
       return;
     }
@@ -59,4 +59,17 @@ export function billRisk(transactions, accounts = [], bills = [], { days = 14 } 
     if (!unchecked.has(index) && !atRisk.has(index)) covered += 1;
   }
   return { covered, atRisk: atRisk.size, unchecked: unchecked.size };
+}
+
+// A usable amount is a finite number, or a non-blank numeric string.
+// "" / "  " / null / NaN / non-numeric values are not amounts (Number("") is 0).
+function usableAmount(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }

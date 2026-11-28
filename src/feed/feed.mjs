@@ -172,10 +172,16 @@ export function buildFeed({
   );
   const body = { items: sealed.items.slice(0, cap), fetchedAt };
   // Contract addition: when the cache was last pulled, as its own envelope
-  // field (item occurredAt stays the newest transaction date).
-  const pulledAt = usable ? isoOrNull(cache.pulledAt) : null;
+  // field (item occurredAt stays the newest transaction date). Omitted on
+  // placeholder responses (no cache, no dated transactions, builder error, or seal).
+  const pulledAt =
+    usable && !isPlaceholderFeed(sealed.items) ? isoOrNull(cache.pulledAt) : null;
   if (pulledAt) body.pulledAt = pulledAt;
   return body;
+}
+
+function isPlaceholderFeed(items) {
+  return (items ?? []).some((item) => item?.id === 'bukz:cash_outlook:stub');
 }
 
 function isoOrNull(value) {
@@ -373,26 +379,53 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
  */
 export function billsConfigIsReal(bills) {
   if (!Array.isArray(bills) || bills.length === 0) return false;
-  return !bills.some((bill) => bill && bill.demo === true);
+  // Fail closed: one null, non-object, or unschedulable entry makes the
+  // whole config ineligible, so a bad file never emits "0 covered, 0 at risk".
+  if (!bills.every(billEntryIsWellFormed)) return false;
+  return !bills.some((bill) => bill.demo === true);
+}
+
+function billEntryIsWellFormed(bill) {
+  if (bill == null || typeof bill !== 'object' || Array.isArray(bill)) return false;
+  const cadence = bill.cadence;
+  if (cadence === 'weekly' || cadence === 'biweekly') return Boolean(bill.anchor);
+  if (cadence === 'quarterly' || cadence === 'annual') {
+    return bill.dayOfMonth != null && bill.month != null;
+  }
+  if (cadence === 'manual') return true;
+  // Monthly, or omitted cadence (occurrences treats that as monthly).
+  const day = Number(bill.dayOfMonth);
+  return Number.isFinite(day) && day > 0;
 }
 
 function billItem({ cache, bills, windowDays, ref, occurredAt, status, age }) {
-  const coverage = coverageBand(cache, bills, windowDays);
+  // Title and band come only from bill counts, never from outlook / cash light.
+  // at-risk > 0 → short; otherwise covered. An overdrawn account with no bill
+  // in the window does not change this item.
   const risk = billCounts(cache, bills, windowDays);
+  if (!risk) {
+    return feedItem({
+      id: `bukz:bill_coverage:${ref}`,
+      title: 'Bill coverage is not available yet',
+      summary: 'Scheduled-bill coverage for the window.',
+      occurredAt,
+      status,
+      meta: { kind: 'bill_coverage', windowDays: String(windowDays), cacheAge: age },
+    });
+  }
+  const coverage = risk.atRisk > 0 ? 'short' : 'covered';
   return feedItem({
     id: `bukz:bill_coverage:${ref}`,
     title: BILL_TITLE[coverage],
-    summary: risk
-      ? `${risk.covered} covered, ${risk.atRisk} at risk, over ${windowDays} days.`
-      : 'Scheduled-bill coverage for the window.',
+    summary: `${risk.covered} covered, ${risk.atRisk} at risk, over ${windowDays} days.`,
     occurredAt,
     status,
     meta: {
       kind: 'bill_coverage',
       coverage,
       windowDays: String(windowDays),
-      coveredCount: risk?.covered,
-      atRiskCount: risk?.atRisk,
+      coveredCount: risk.covered,
+      atRiskCount: risk.atRisk,
       cacheAge: age,
     },
   });
@@ -460,20 +493,6 @@ function cashLight(cache, bills, windowDays) {
     return 'yellow';
   }
   return 'yellow';
-}
-
-function coverageBand(cache, bills, windowDays) {
-  const accounts = openAccounts(cache);
-  if (!accounts.length) return 'watch';
-  try {
-    const report = outlook(cache.transactions ?? [], cache.accounts ?? [], bills, { days: windowDays });
-    if (report.status === 'red') return 'short';
-    if (report.status === 'yellow') return 'watch';
-    if ((report.unmatchedBills ?? []).length || (report.manualWatch ?? []).length) return 'watch';
-    return 'covered';
-  } catch {
-    return 'watch';
-  }
 }
 
 function billCounts(cache, bills, windowDays) {

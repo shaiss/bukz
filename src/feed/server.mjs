@@ -2,13 +2,15 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { timingSafeEqual } from 'node:crypto';
 
-import { amountsUnlocked, buildFeed, clampFeedLimit } from './feed.mjs';
+import { amountsUnlocked, buildFeedDetailed, clampFeedLimit } from './feed.mjs';
 
 // Read-only famdash feed. Separate from the dashboard server on purpose:
 // `serve` is unauthenticated and must stay on 127.0.0.1. This process
 // answers GET /healthz and GET / with {"ok":true} (liveness only: no auth,
 // no cache, no secrets) and GET /api/feed/recent behind a bearer token.
 // The feed reads the last cache from disk — it never calls YNAB or Xero.
+// Each 200 emits one diagnostics object to `log` (default: none) — counts by
+// status plus the names of any seal checks that tripped, never their values.
 
 export function bearerOk(authorization, expected) {
   if (!expected) return false;
@@ -30,9 +32,10 @@ export function startFeedServer({
   billsPath,
   apiKey,
   now = () => new Date(),
+  log = () => {},
 } = {}) {
   const server = createServer((req, res) => {
-    handle(req, res, { dataPath, billsPath, apiKey, now }).catch(() => {
+    handle(req, res, { dataPath, billsPath, apiKey, now, log }).catch(() => {
       sendJson(res, 500, { error: 'feed unavailable' });
     });
   });
@@ -68,14 +71,21 @@ async function handle(req, res, opts) {
 
   const cache = await readJson(opts.dataPath);
   const bills = (await readJson(opts.billsPath)) ?? [];
-  const body = buildFeed({
+  const { items, fetchedAt, diagnostics } = buildFeedDetailed({
     cache,
     bills,
     now: opts.now(),
     limit: clampFeedLimit(url.searchParams.get('limit')),
     amounts: amountsUnlocked(url.searchParams.get('amounts')),
   });
-  sendJson(res, 200, body);
+  // Counts, booleans, and fixed check names only. Never a matched value, a
+  // header, a path, or a query string. A log failure must not fail the request.
+  try {
+    opts.log({ feed: diagnostics });
+  } catch {
+    // ignore
+  }
+  sendJson(res, 200, { items, fetchedAt });
 }
 
 async function readJson(path) {

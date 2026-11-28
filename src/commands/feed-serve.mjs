@@ -2,12 +2,16 @@ import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { parse, out, num } from '../cli.mjs';
 import { startFeedServer } from '../feed/server.mjs';
+import { refreshHoursFor, startPullRefresh } from '../feed/refresh.mjs';
+import { pullCache } from './pull.mjs';
+import { getProvider } from '../providers/index.mjs';
 import { CACHE_PATH } from '../data.mjs';
 import { ROOT } from '../env.mjs';
 
 // Long-running read-only feed for famdash. Prints one JSON line at startup
-// (booleans and paths only — never the API key) and then stays quiet.
-// Request logs would risk echoing Authorization.
+// (booleans, paths, and the refresh interval — never the API key). Periodic
+// refresh lines are counts and booleans only. Request logs are omitted so
+// we never echo Authorization.
 export async function run(argv) {
   const opts = parse(argv, {
     port: { type: 'string' },
@@ -32,10 +36,23 @@ export async function run(argv) {
   const billsPath = opts.bills
     ? resolve(process.cwd(), opts.bills)
     : resolve(ROOT, 'config', 'bills.json');
+  // Parse the interval before listen so a typo fails the process rather
+  // than silently running without a refresh. The raw env value is not
+  // echoed. `--in` disables refresh so a fixture is never overwritten.
+  const intervalHours = refreshHoursFor({
+    dataPath,
+    envValue: process.env.BUKZ_PULL_INTERVAL_HOURS,
+    cachePath: CACHE_PATH,
+  });
 
   const loopback = isLoopbackHost(host);
   const auth = Boolean(process.env.BUKZ_API_KEY);
   const server = await startFeedServer({ port, host, dataPath, billsPath });
+  const refresh = startPullRefresh({
+    intervalHours,
+    pull: () => pullCache({ provider: getProvider(), cachePath: dataPath }),
+  });
+
   const shownHost = host === '::1' ? '[::1]' : host;
   const note = [
     auth
@@ -51,9 +68,17 @@ export async function run(argv) {
     auth,
     data: { path: dataPath, ok: existsSync(dataPath) },
     bills: { path: billsPath, ok: existsSync(billsPath) },
+    refresh: { enabled: refresh.enabled, intervalHours },
     note,
   });
-  await new Promise(() => {});
+  await new Promise((resolve) => {
+    const done = () => {
+      refresh.stop();
+      server.close(() => resolve());
+    };
+    process.once('SIGTERM', done);
+    process.once('SIGINT', done);
+  });
 }
 
 // Loopback is the only bind that starts with no extra intent. Anything else

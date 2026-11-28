@@ -51,9 +51,10 @@ export function loadData(opts = {}) {
 }
 
 // Does a usable cache exist? (false on missing OR corrupt/unparseable.)
-export function existsCache() {
+// `path` is for tests and for pullCache when the cache is not the default.
+export function existsCache(path = CACHE_PATH) {
   try {
-    loadData({});
+    loadData(path === CACHE_PATH ? {} : { in: path });
     return true;
   } catch {
     return false;

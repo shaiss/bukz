@@ -802,4 +802,5 @@ test('help text documents the non-loopback opt-in', () => {
   assert.match(res.stdout, /BUKZ_FEED_ALLOW_NON_LOOPBACK=1/);
   assert.match(res.stdout, /Cipher must CLEAR/);
   assert.match(res.stdout, /does not include secrets/);
+  assert.match(res.stdout, /BUKZ_PULL_INTERVAL_HOURS/);
 });

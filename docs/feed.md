@@ -15,7 +15,7 @@ Authorization: Bearer <BUKZ_API_KEY>
 - Missing or wrong bearer → `401` `{"error":"unauthorized"}`. The key is not accepted in the query string.
 - Success → `{"items": FeedItem[], "fetchedAt": "<ISO>"}`.
 - `limit` clamps to 1–50 (default 10). Non-numeric values use the default.
-- GET only. No YNAB or Xero calls. The handler re-reads the cache file each request.
+- GET only. The handler re-reads the cache file each request and never calls YNAB or Xero. Background refresh is a separate timer in the same process (see Freshness).
 
 `FeedItem` matches famdash `src/lib/feeds/types.ts`:
 
@@ -50,11 +50,13 @@ Locked set. The feed does not invent others.
 
 ## Freshness
 
-The feed serves the last successful cache. It does not block on a live pull.
+The feed serves the last successful cache. The HTTP handler does not block on a live pull.
 
 - Cache age ≤ 6 hours → item `status: "ok"` and `meta.cacheAge` (whole seconds).
 - Older than 6 hours → the same kinds, computed from that cache, with `status: "stub"`.
 - No cache, or a cache with no transactions → five placeholder items, `status: "stub"`. The variance placeholder is not a spending signal (`summary` says so).
+
+`feed-serve` also refreshes the default cache in-process every 3 hours (`BUKZ_PULL_INTERVAL_HOURS`, default 3; `0` disables). The first background pull waits a full interval after startup (the Railway start command already pulls once). A failed pull keeps the last cache and is retried on the next interval; pulls never overlap. Refresh logs are JSON counts and booleans only (`ok`, `fetched`, `total`, `incremental`) — no paths, payees, amounts, error text, or secrets. `--in FILE` disables the timer so a fixture is never overwritten. The HTTP handler still never calls YNAB.
 
 ## Deny list
 

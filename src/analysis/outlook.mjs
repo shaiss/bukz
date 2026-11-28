@@ -99,7 +99,7 @@ export function outlook(transactions, accounts = [], bills = [], { days = 14 } =
 // reflected in the balance. Weekly/biweekly bills key off `anchor` (a known
 // past occurrence); everything else keys off dayOfMonth (+ `month` for
 // quarterly/annual anchors).
-function occurrences(bill, fromDate, toDate) {
+export function occurrences(bill, fromDate, toDate) {
   const out = [];
 
   if (bill.cadence === 'weekly' || bill.cadence === 'biweekly') {

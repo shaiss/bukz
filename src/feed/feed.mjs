@@ -11,6 +11,7 @@ import { monthAhead } from '../analysis/budget.mjs';
 import { toCents } from '../analysis/money.mjs';
 import { newestDate } from '../analysis/period.mjs';
 import { isUncategorized } from '../analysis/categorization.mjs';
+import { billRisk } from '../analysis/bill-risk.mjs';
 
 export { isUncategorized };
 
@@ -50,6 +51,8 @@ const FEED_SAFE_PHRASES = [
   'Scheduled-bill coverage for the window.',
   'Month-ahead funding band.',
   'Category group compared with its plan.',
+  'Nothing is missing a category this month.',
+  'No group plans to compare yet.',
   'Category inbox is not available yet',
   'No fresh cache to read.',
   'Bill coverage is not available yet',
@@ -167,7 +170,17 @@ export function buildFeed({
     now,
     { amounts: allowAmounts }
   );
-  return { items: sealed.items.slice(0, cap), fetchedAt };
+  const body = { items: sealed.items.slice(0, cap), fetchedAt };
+  // Contract addition: when the cache was last pulled, as its own envelope
+  // field (item occurredAt stays the newest transaction date).
+  const pulledAt = usable ? isoOrNull(cache.pulledAt) : null;
+  if (pulledAt) body.pulledAt = pulledAt;
+  return body;
+}
+
+function isoOrNull(value) {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 /** Replace the payload when it would leak deny-list material. Never echoes the hit. */
@@ -213,16 +226,21 @@ export function scrubSafeFeedHaystack(blob) {
   for (const phrase of FEED_SAFE_PHRASES) {
     s = s.replaceAll(new RegExp(escapeRegExp(phrase), 'gi'), ' ');
   }
-  // Variance titles are `${group} is over|under` — scrub only that locked suffix.
+  // Variance titles are `${group} is over|under|on plan` — scrub only that locked suffix.
   s = s.replace(/ is over\b/gi, ' ');
   s = s.replace(/ is under\b/gi, ' ');
+  s = s.replace(/ is on plan\b/gi, ' ');
+  // Count templates: exact shape only, digits required.
+  s = s.replace(/\b\d+ rows? this month (?:has|have) no category\./gi, ' ');
+  s = s.replace(/\b\d+ covered, \d+ at risk, over \d+ days\./gi, ' ');
+  s = s.replace(/\b\d+ over, \d+ under, \d+ on\./gi, ' ');
   // Enum values only when JSON-encoded, never bare words in copy.
   for (const token of FEED_SAFE_ENUMS) {
     s = s.replaceAll(new RegExp(`"${escapeRegExp(token)}"`, 'gi'), '""');
   }
   // Meta / item keys only (quoted key form).
   s = s.replace(
-    /"(kind|count|month|coverage|band|direction|group|source|title|summary|status|id|meta|items|fetchedAt|occurredAt)"\s*:/gi,
+    /"(kind|count|month|coverage|band|direction|group|source|title|summary|status|id|meta|items|fetchedAt|occurredAt|coveredCount|atRiskCount|uncheckedCount|overGroups|underGroups|onGroups)"\s*:/gi,
     ' '
   );
   // Ids / occurredAt / meta.month are expected structural dates, not payee leaks.
@@ -291,13 +309,14 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
   const occurredAt = `${ref}T00:00:00.000Z`;
   const month = ref.slice(0, 7);
   const age = fresh.cacheAge;
+  const flags = groupVariance(cache, month);
 
   const items = [
     cashItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
     uncategorizedItem({ txns, month, occurredAt, status, age }),
     billItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
-    fundingItem({ cache, occurredAt, status, age }),
-    ...varianceItems({ cache, month, occurredAt, status, age }),
+    fundingItem({ cache, flags, occurredAt, status, age }),
+    ...varianceItems({ flags, month, occurredAt, status, age }),
   ];
   return items.filter(Boolean);
 }
@@ -325,8 +344,11 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
   ).length;
   return feedItem({
     id: `bukz:uncategorized:${month}`,
-    title: 'Transactions are missing a category',
-    summary: 'Rows in the focus month with no category.',
+    title: `${count} uncategorized`,
+    summary:
+      count === 0
+        ? 'Nothing is missing a category this month.'
+        : `${count} ${count === 1 ? 'row this month has' : 'rows this month have'} no category.`,
     occurredAt,
     status,
     meta: {
@@ -340,17 +362,28 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
 
 function billItem({ cache, bills, windowDays, ref, occurredAt, status, age }) {
   const coverage = coverageBand(cache, bills, windowDays);
+  const risk = billCounts(cache, bills, windowDays);
   return feedItem({
     id: `bukz:bill_coverage:${ref}`,
     title: BILL_TITLE[coverage],
-    summary: 'Scheduled-bill coverage for the window.',
+    summary: risk
+      ? `${risk.covered} covered, ${risk.atRisk} at risk, over ${windowDays} days.`
+      : 'Scheduled-bill coverage for the window.',
     occurredAt,
     status,
-    meta: { kind: 'bill_coverage', coverage, windowDays: String(windowDays), cacheAge: age },
+    meta: {
+      kind: 'bill_coverage',
+      coverage,
+      windowDays: String(windowDays),
+      coveredCount: risk?.covered,
+      atRiskCount: risk?.atRisk,
+      uncheckedCount: risk?.unchecked,
+      cacheAge: age,
+    },
   });
 }
 
-function fundingItem({ cache, occurredAt, status, age }) {
+function fundingItem({ cache, flags, occurredAt, status, age }) {
   let band = 'hold';
   let month = null;
   try {
@@ -360,22 +393,33 @@ function fundingItem({ cache, occurredAt, status, age }) {
   } catch {
     band = 'hold';
   }
+  const tally = { over: 0, under: 0, on: 0 };
+  for (const flag of flags) tally[flag.direction] += 1;
+  const any = flags.length > 0;
   return feedItem({
     id: month ? `bukz:budget_funding:${month}` : 'bukz:budget_funding:none',
     title: BAND_TITLE[band],
-    summary: 'Month-ahead funding band.',
+    summary: any
+      ? `${tally.over} over, ${tally.under} under, ${tally.on} on.`
+      : 'No group plans to compare yet.',
     occurredAt,
     status,
-    meta: { kind: 'budget_funding', band, cacheAge: age },
+    meta: {
+      kind: 'budget_funding',
+      band,
+      overGroups: any ? tally.over : undefined,
+      underGroups: any ? tally.under : undefined,
+      onGroups: any ? tally.on : undefined,
+      cacheAge: age,
+    },
   });
 }
 
-function varianceItems({ cache, month, occurredAt, status, age }) {
-  const flags = groupVariance(cache, month);
+function varianceItems({ flags, month, occurredAt, status, age }) {
   return flags.map((flag) =>
     feedItem({
       id: `bukz:variance_flag:${month}:${slug(flag.group)}`,
-      title: `${flag.group} is ${flag.direction}`,
+      title: flag.direction === 'on' ? `${flag.group} is on plan` : `${flag.group} is ${flag.direction}`,
       summary: 'Category group compared with its plan.',
       occurredAt,
       status,
@@ -417,6 +461,14 @@ function coverageBand(cache, bills, windowDays) {
   }
 }
 
+function billCounts(cache, bills, windowDays) {
+  try {
+    return billRisk(cache.transactions ?? [], cache.accounts ?? [], bills, { days: windowDays });
+  } catch {
+    return null;
+  }
+}
+
 function groupVariance(cache, fallbackMonth) {
   const months = cache.budgetMonths ?? [];
   const txns = cache.transactions ?? [];
@@ -437,21 +489,22 @@ function groupVariance(cache, fallbackMonth) {
     (cache.categories ?? []).map((c) => [c.name, typeof c.group === 'string' ? c.group.trim() : ''])
   );
   const cents = new Map();
+  const planned = new Set(); // groups with any budget or spend this month
   for (const row of report.categories) {
     const group = safeGroup(groupByName.get(row.category));
     if (!group) continue;
     cents.set(group, (cents.get(group) ?? 0) + toCents(row.remaining));
+    if (toCents(row.budgeted) !== 0 || toCents(row.actual) !== 0) planned.add(group);
   }
   const flags = [];
   for (const [group, c] of cents) {
-    if (c === 0) continue;
-    flags.push({ group, direction: c < 0 ? 'over' : 'under' });
+    // At plan (exactly zero remaining) counts only for a group that has a
+    // budget or spend; an empty group is not "on plan", it is just empty.
+    if (c === 0 && !planned.has(group)) continue;
+    flags.push({ group, direction: c < 0 ? 'over' : c > 0 ? 'under' : 'on' });
   }
-  flags.sort(
-    (a, b) =>
-      (a.direction === b.direction ? 0 : a.direction === 'over' ? -1 : 1) ||
-      a.group.localeCompare(b.group)
-  );
+  const order = { over: 0, under: 1, on: 2 };
+  flags.sort((a, b) => order[a.direction] - order[b.direction] || a.group.localeCompare(b.group));
   return flags;
 }
 

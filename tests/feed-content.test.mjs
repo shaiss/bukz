@@ -1,0 +1,354 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { billRisk } from '../src/analysis/bill-risk.mjs';
+import { buildFeed, leakHits, sensitiveStrings } from '../src/feed/feed.mjs';
+import { startFeedServer } from '../src/feed/server.mjs';
+
+// Synthetic data only: every label and number below is invented.
+const NOW = new Date('2026-11-20T15:00:00.000Z');
+const PULLED = '2026-11-20T14:30:00.000Z';
+const REF = '2026-11-20'; // newest transaction date, so the bill window is 11-21..12-04
+
+const FLUSH = 'Example Flush Account';
+const SHORT = 'Example Short Account';
+const CLOSED = 'Example Closed Account';
+
+const accounts = [
+  { id: 'syn-acct-flush', name: FLUSH, closed: false, balance: 1000, type: 'checking' },
+  { id: 'syn-acct-short', name: SHORT, closed: false, balance: 100, type: 'checking' },
+  { id: 'syn-acct-closed', name: CLOSED, closed: true, balance: 500, type: 'checking' },
+];
+
+const bill = (name, amount, dayOfMonth, paidFrom, extra = {}) => ({
+  name,
+  amount,
+  cadence: 'monthly',
+  dayOfMonth,
+  paidFrom,
+  autopay: 'yes',
+  active: true,
+  ...extra,
+});
+
+// Window is (11-20, 12-04]. Days 21–30 land in November, 1–4 in December.
+const bills = [
+  bill('Example Bill A', 30, 22, SHORT), // 100 -> 70: covered
+  bill('Example Bill B', 90, 25, SHORT), // 70 -> -20: AT RISK (short account, not rescued by the flush one)
+  bill('Example Bill C', 200, 23, FLUSH), // covered
+  bill('Example Bill D', 300, 26, FLUSH), // covered
+  bill('Example Bill E', 10, 24, 'Example Unknown Account'), // unchecked: no such account
+  bill('Example Bill F', null, 24, FLUSH), // unchecked: variable amount
+  bill('Example Bill G', 5, 24, FLUSH, { active: false }), // inactive: ignored
+  bill('Example Bill H', 7, 10, SHORT), // due 12-10: outside the window, ignored
+  bill('Example Bill I', 15, 27, CLOSED), // unchecked: closed account
+];
+
+const txns = [
+  {
+    id: 'syn-t1',
+    date: REF,
+    amount: -5,
+    payee: 'Example Shop',
+    category: 'Example Spending',
+    categoryId: 'syn-cat-1',
+    account: FLUSH,
+    transfer: false,
+  },
+];
+
+const cacheBase = {
+  pulledAt: PULLED,
+  transactions: txns,
+  categories: [{ id: 'syn-cat-1', name: 'Example Spending', group: 'Example Group One' }],
+  accounts,
+  budgetMonths: [
+    { month: '2026-10', categories: [{ id: 'syn-cat-1', name: 'Example Spending', budgeted: 50 }] },
+    { month: '2026-11', categories: [{ id: 'syn-cat-1', name: 'Example Spending', budgeted: 50 }] },
+    { month: '2026-12', categories: [{ id: 'syn-cat-1', name: 'Example Spending', budgeted: 50 }] },
+  ],
+};
+
+const item = (items, kind, group) =>
+  items.find((i) => i.meta.kind === kind && (group == null || i.meta.group === group));
+
+test('billRisk: each paying account is evaluated on its own (short flags, flush does not)', () => {
+  const r = billRisk(txns, accounts, bills, { days: 14 });
+  // A, C, D covered. B at risk. E, F, I unchecked. G inactive, H out of window.
+  assert.deepEqual(r, { covered: 3, atRisk: 1, unchecked: 3 });
+
+  // Flush account alone: nothing at risk.
+  const flushOnly = billRisk(txns, accounts, bills.filter((b) => b.paidFrom === FLUSH && b.amount != null && b.active), { days: 14 });
+  assert.deepEqual(flushOnly, { covered: 2, atRisk: 0, unchecked: 0 });
+
+  // Short account alone: one covered, one at risk.
+  const shortOnly = billRisk(txns, accounts, bills.filter((b) => b.paidFrom === SHORT && b.dayOfMonth !== 10), { days: 14 });
+  assert.deepEqual(shortOnly, { covered: 1, atRisk: 1, unchecked: 0 });
+
+  // Not pooled: moving the flush balance onto the short account's bills would
+  // cover them, but cash in another account never counts.
+  const pooledWouldCover = accounts.map((a) => (a.name === SHORT ? { ...a, balance: 100 } : a));
+  assert.equal(billRisk(txns, pooledWouldCover, bills, { days: 14 }).atRisk, 1);
+});
+
+test('billRisk: same-day bills are walked smallest first, and a bill needs the balance on its own date', () => {
+  const acct = [{ id: 'a', name: 'Example Acct', closed: false, balance: 100, type: 'checking' }];
+  const sameDay = [bill('Example X', 60, 22, 'Example Acct'), bill('Example Y', 50, 22, 'Example Acct')];
+  assert.deepEqual(billRisk(txns, acct, sameDay), { covered: 1, atRisk: 1, unchecked: 0 });
+  // Exactly enough is covered.
+  const exact = [bill('Example X', 60, 22, 'Example Acct'), bill('Example Y', 40, 22, 'Example Acct')];
+  assert.deepEqual(billRisk(txns, acct, exact), { covered: 2, atRisk: 0, unchecked: 0 });
+  // A weekly bill with two occurrences counts once, and is at risk if either occurrence is.
+  const weekly = [bill('Example W', 60, null, 'Example Acct', { cadence: 'weekly', anchor: '2026-11-02' })];
+  assert.deepEqual(billRisk(txns, acct, weekly), { covered: 0, atRisk: 1, unchecked: 0 });
+  // Nothing due: nothing counted.
+  assert.deepEqual(billRisk(txns, acct, []), { covered: 0, atRisk: 0, unchecked: 0 });
+});
+
+test('bill_coverage item: counts in copy and meta, no names or amounts', () => {
+  const cache = { ...cacheBase };
+  const { items } = buildFeed({ cache, bills, now: NOW, limit: 50 });
+  const b = item(items, 'bill_coverage');
+  assert.equal(b.status, 'ok');
+  assert.equal(b.summary, '3 covered, 1 at risk, over 14 days.');
+  assert.equal(b.title, 'Bill coverage is tight');
+  assert.equal(b.meta.coverage, 'short');
+  assert.equal(b.meta.coveredCount, '3');
+  assert.equal(b.meta.atRiskCount, '1');
+  assert.equal(b.meta.uncheckedCount, '3');
+  assert.equal(b.meta.windowDays, '14');
+  assert.equal(b.id, `bukz:bill_coverage:${REF}`);
+  assert.equal(b.occurredAt, `${REF}T00:00:00.000Z`);
+});
+
+test('budget_funding rolls up group over/under/on; variance rows keep an on band', () => {
+  const groups = [
+    ['syn-over', 'Example Over Category', 'Example Group Over', 40, 60], // budget 40, spent 60
+    ['syn-under', 'Example Under Category', 'Example Group Under', 100, 20],
+    ['syn-on', 'Example On Category', 'Example Group On', 75, 75],
+    ['syn-empty', 'Example Empty Category', 'Example Group Empty', 0, 0],
+  ];
+  const cache = {
+    pulledAt: PULLED,
+    transactions: groups
+      .filter((g) => g[4] > 0)
+      .map(([id, name, , , spent], n) => ({
+        id: `syn-t-${n}`,
+        date: '2026-11-10',
+        amount: -spent,
+        payee: 'Example Shop',
+        category: name,
+        categoryId: id,
+        account: FLUSH,
+        transfer: false,
+      }))
+      .concat([{ ...txns[0], category: 'Example Under Category', categoryId: 'syn-under', amount: 0 }]),
+    categories: groups.map(([id, name, group]) => ({ id, name, group })),
+    accounts,
+    budgetMonths: ['2026-10', '2026-11', '2026-12'].map((month) => ({
+      month,
+      categories: groups.map(([id, name, , budgeted]) => ({ id, name, budgeted })),
+    })),
+  };
+  // Make the newest transaction day land in November.
+  cache.transactions[cache.transactions.length - 1].date = REF;
+  const { items } = buildFeed({ cache, bills: [], now: NOW, limit: 50 });
+
+  const funding = item(items, 'budget_funding');
+  assert.equal(funding.summary, '1 over, 1 under, 1 on.');
+  assert.equal(funding.meta.overGroups, '1');
+  assert.equal(funding.meta.underGroups, '1');
+  assert.equal(funding.meta.onGroups, '1');
+  assert.equal(funding.meta.fundedPct, undefined);
+
+  const flags = items.filter((i) => i.meta.kind === 'variance_flag');
+  assert.deepEqual(
+    flags.map((i) => [i.meta.group, i.meta.direction, i.title]),
+    [
+      ['Example Group Over', 'over', 'Example Group Over is over'],
+      ['Example Group Under', 'under', 'Example Group Under is under'],
+      ['Example Group On', 'on', 'Example Group On is on plan'],
+    ],
+  );
+  // The empty group is not "on plan".
+  assert.equal(flags.some((i) => i.meta.group === 'Example Group Empty'), false);
+  assert.ok(items.every((i) => i.status === 'ok'));
+  assert.equal(items.some((i) => /not available yet/.test(i.title)), false);
+});
+
+test('budget_funding without any group plans says so and emits no tally', () => {
+  const cache = { ...cacheBase, budgetMonths: [] };
+  const { items } = buildFeed({ cache, bills: [], now: NOW, limit: 50 });
+  const funding = item(items, 'budget_funding');
+  assert.equal(funding.summary, 'No group plans to compare yet.');
+  for (const key of ['overGroups', 'underGroups', 'onGroups']) assert.equal(funding.meta[key], undefined);
+  assert.ok(items.every((i) => i.status === 'ok'));
+});
+
+test('uncategorized: count in title and summary', () => {
+  const mk = (n) => ({
+    ...cacheBase,
+    transactions: [
+      ...txns,
+      ...Array.from({ length: n }, (_, i) => ({
+        id: `syn-u-${i}`,
+        date: REF,
+        amount: -1,
+        payee: 'Example Shop',
+        category: null,
+        categoryId: null,
+        account: FLUSH,
+        transfer: false,
+      })),
+    ],
+  });
+  const read = (n) => item(buildFeed({ cache: mk(n), bills: [], now: NOW, limit: 50 }).items, 'uncategorized');
+  const zero = read(0);
+  assert.equal(zero.title, '0 uncategorized');
+  assert.equal(zero.summary, 'Nothing is missing a category this month.');
+  assert.equal(zero.meta.count, '0');
+  const one = read(1);
+  assert.equal(one.title, '1 uncategorized');
+  assert.equal(one.summary, '1 row this month has no category.');
+  const three = read(3);
+  assert.equal(three.title, '3 uncategorized');
+  assert.equal(three.summary, '3 rows this month have no category.');
+  assert.equal(three.meta.count, '3');
+  assert.equal(three.meta.month, '2026-11');
+});
+
+test('the seal passes on the new copy even when YNAB labels collide with it', () => {
+  // Labels that are words in the new templates. They are forbidden strings
+  // (4+ chars) but must not seal locked copy.
+  const labels = ['Covered', 'Risk', 'Over', 'Under', 'Plan', 'Rows', 'Days', 'Month', 'Category', 'Funding', 'Cash'];
+  const cache = {
+    ...cacheBase,
+    transactions: [
+      ...txns,
+      ...labels.map((l, i) => ({
+        id: `syn-c-${i}`,
+        date: REF,
+        amount: -1,
+        payee: l,
+        category: l,
+        categoryId: `syn-cat-${l}`,
+        account: l,
+        transfer: false,
+      })),
+      { id: 'syn-u', date: REF, amount: -1, payee: 'Example Shop', category: null, categoryId: null, account: FLUSH, transfer: false },
+    ],
+    categories: [
+      ...cacheBase.categories,
+      ...labels.map((l) => ({ id: `syn-cat-${l}`, name: l, group: 'Example Group Two' })),
+    ],
+    accounts: [...accounts, ...labels.map((l, i) => ({ id: `syn-a-${i}`, name: l, closed: false, balance: 10, type: 'checking' }))],
+    budgetMonths: ['2026-10', '2026-11', '2026-12'].map((month) => ({
+      month,
+      categories: [
+        { id: 'syn-cat-1', name: 'Example Spending', budgeted: 50 },
+        ...labels.map((l) => ({ id: `syn-cat-${l}`, name: l, budgeted: 1 })),
+      ],
+    })),
+  };
+  const { items } = buildFeed({ cache, bills, now: NOW, limit: 50 });
+  assert.ok(items.every((i) => i.status === 'ok'), JSON.stringify(items.map((i) => i.status)));
+  assert.equal(items.some((i) => /not available yet/.test(i.title)), false);
+  assert.match(item(items, 'bill_coverage').summary, /^\d+ covered, \d+ at risk, over 14 days\.$/);
+  assert.match(item(items, 'budget_funding').summary, /^\d+ over, \d+ under, \d+ on\.$/);
+  assert.match(item(items, 'uncategorized').summary, /no category\.$/);
+});
+
+test('the deny list is not weakened by the new copy: real leaks still hit', () => {
+  const cache = { ...cacheBase };
+  const forbidden = sensitiveStrings(cache, bills);
+  const { items } = buildFeed({ cache, bills, now: NOW, limit: 50 });
+  assert.deepEqual(leakHits(items, forbidden), []);
+  const b = item(items, 'bill_coverage');
+  const swap = (patch) => items.map((i) => (i === b ? { ...i, ...patch } : i));
+  assert.ok(leakHits(swap({ summary: `${b.summary} Example Bill A` }), forbidden).includes('Example Bill A'));
+  assert.ok(leakHits(swap({ summary: `${b.summary} ${FLUSH}` }), forbidden).includes(FLUSH));
+  assert.ok(leakHits(swap({ summary: `${b.summary} $30` }), forbidden).includes('$'));
+  assert.ok(leakHits(swap({ summary: `${b.summary} 12.50` }), forbidden).includes('decimal-amount'));
+  assert.ok(leakHits(swap({ summary: '3 covered, 1 at risk, over 14 days. Example Shop' }), forbidden).includes('Example Shop'));
+  // A template with a name wedged in is not the locked shape, so it is not scrubbed.
+  assert.ok(leakHits(swap({ summary: '3 covered, Example Shop at risk, over 14 days.' }), forbidden).includes('Example Shop'));
+  const f = items.find((i) => i.meta.kind === 'budget_funding');
+  const swapF = (patch) => items.map((i) => (i === f ? { ...i, ...patch } : i));
+  assert.ok(leakHits(swapF({ summary: `${f.summary} Example Shop` }), forbidden).includes('Example Shop'));
+  assert.ok(leakHits(swapF({ meta: { ...f.meta, note: SHORT } }), forbidden).includes(SHORT));
+});
+
+test('no names or amounts anywhere in the output', () => {
+  const cache = { ...cacheBase };
+  const { items, fetchedAt, pulledAt } = buildFeed({ cache, bills, now: NOW, limit: 50 });
+  const blob = JSON.stringify({ items, fetchedAt, pulledAt });
+  for (const forbidden of [
+    FLUSH, SHORT, CLOSED, 'Example Bill', 'Example Shop', 'Example Spending', 'Example Unknown',
+    'syn-', '1000', '$',
+  ]) {
+    assert.equal(blob.includes(forbidden), false, forbidden);
+  }
+  assert.doesNotMatch(blob, /(?<!\d)\d+\.\d{2}(?!\d)/);
+  for (const i of items) {
+    for (const [key, value] of Object.entries(i.meta)) {
+      assert.equal(typeof value, 'string', key);
+      // Enums, month/date stamps, group labels, or non-negative integers only.
+      if (key.endsWith('Count') || key.endsWith('Groups') || key === 'count' || key === 'windowDays' || key === 'cacheAge') {
+        assert.match(value, /^\d+$/, key);
+      }
+    }
+    assert.equal('pulledAt' in i, false);
+  }
+});
+
+test('pulledAt is its own envelope field; occurredAt stays the newest transaction date', () => {
+  const body = buildFeed({ cache: cacheBase, bills, now: NOW, limit: 50 });
+  assert.deepEqual(Object.keys(body).sort(), ['fetchedAt', 'items', 'pulledAt']);
+  assert.equal(body.pulledAt, PULLED);
+  assert.equal(body.fetchedAt, NOW.toISOString());
+  assert.ok(body.items.every((i) => i.occurredAt === `${REF}T00:00:00.000Z`));
+
+  // A stale cache keeps its pulledAt so the panel can say how old it is.
+  const stale = buildFeed({ cache: { ...cacheBase, pulledAt: '2026-11-01T00:00:00.000Z' }, bills, now: NOW, limit: 50 });
+  assert.equal(stale.pulledAt, '2026-11-01T00:00:00.000Z');
+  assert.ok(stale.items.every((i) => i.status === 'stub'));
+
+  // Normalized to ISO; unparseable or missing is omitted, not guessed.
+  const offset = buildFeed({ cache: { ...cacheBase, pulledAt: '2026-11-20T09:30:00-05:00' }, bills, now: NOW });
+  assert.equal(offset.pulledAt, '2026-11-20T14:30:00.000Z');
+  for (const pulledAt of [undefined, null, 'not a date', 12345]) {
+    const none = buildFeed({ cache: { ...cacheBase, pulledAt }, bills, now: NOW });
+    assert.equal('pulledAt' in none, false);
+  }
+  assert.equal('pulledAt' in buildFeed({ cache: null, now: NOW }), false);
+});
+
+test('feed http: the response carries pulledAt next to fetchedAt', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bukz-content-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cachePath = join(dir, 'transactions.json');
+  const billsPath = join(dir, 'bills.json');
+  writeFileSync(cachePath, JSON.stringify(cacheBase));
+  writeFileSync(billsPath, JSON.stringify(bills));
+  const server = await startFeedServer({
+    port: 0,
+    dataPath: cachePath,
+    billsPath,
+    apiKey: 'test-content-key',
+    now: () => NOW,
+  });
+  t.after(() => new Promise((done) => server.close(done)));
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/api/feed/recent?limit=10`, {
+    headers: { Authorization: 'Bearer test-content-key' },
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.pulledAt, PULLED);
+  assert.equal(body.fetchedAt, NOW.toISOString());
+  assert.ok(body.items.every((i) => i.status === 'ok'));
+  assert.equal(item(body.items, 'bill_coverage').summary, '3 covered, 1 at risk, over 14 days.');
+  assert.equal(JSON.stringify(body).includes('test-content-key'), false);
+});

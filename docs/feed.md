@@ -13,7 +13,7 @@ Authorization: Bearer <BUKZ_API_KEY>
 
 - `GET /healthz` and `GET /` return `{"ok":true}` with no auth — liveness only, not the finance feed.
 - Missing or wrong bearer → `401` `{"error":"unauthorized"}`. The key is not accepted in the query string.
-- Success → `{"items": FeedItem[], "fetchedAt": "<ISO>"}`.
+- Success → `{"items": FeedItem[], "fetchedAt": "<ISO>", "pulledAt": "<ISO>"}`. `fetchedAt` is when the response was built. `pulledAt` is when the cache was last pulled (ISO, normalized). It is omitted when the cache has no usable `pulledAt`, and for placeholder responses. It is an envelope field, not an item field; item `occurredAt` stays the newest transaction date.
 - `limit` clamps to 1–50 (default 10). Non-numeric values use the default.
 - GET only. No YNAB or Xero calls. The handler re-reads the cache file each request.
 
@@ -40,11 +40,17 @@ There is one `cash_outlook` item. Checkpoint and outlook are not split into two 
 
 Locked set. The feed does not invent others.
 
+Item shapes (all values are labels, enums, or integer counts; never names or amounts). Counts are base-10 integers as strings in `meta`.
+
 1. `cash_outlook` — summary carries the overall light. `meta.liabilityWatch` is `true` only when that light is red. No account names.
-2. `uncategorized` — `meta.count` and `meta.month` (`YYYY-MM`) only. `isUncategorized`: null or blank category, the label `Uncategorized`, or a null/blank `categoryId`. Transfers are excluded.
-3. `bill_coverage` — `meta.coverage` `covered`|`watch`|`short` and `meta.windowDays`. No amounts, no account names.
-4. `budget_funding` — `meta.band` `hold`|`partial`|`funded` only. The percent is mapped internally and is not emitted.
-5. `variance_flag` — category **group** label and `meta.direction` `over`|`under`. No amounts. One item per group that is off its plan, over first.
+2. `uncategorized` — title `N uncategorized`. Summary `Nothing is missing a category this month.` (N = 0), `1 row this month has no category.` or `N rows this month have no category.` Meta: `count` (same N), `month` (`YYYY-MM`). `isUncategorized`: null or blank category, the label `Uncategorized`, or a null/blank `categoryId`. Transfers are excluded. No category names or hints.
+3. `bill_coverage` — title from the coverage band. Summary `N covered, M at risk, over 14 days.` Meta: `coverage` `covered`|`watch`|`short`, `windowDays`, `coveredCount`, `atRiskCount`, `uncheckedCount`. The summary is the generic `Scheduled-bill coverage for the window.` and the count keys are omitted if the counts cannot be computed.
+   - A bill counts when it is active and due in the window (after the newest transaction date, through `windowDays`). It maps to its paying account by `paidFrom` equal to the account `name` (the same mapping `outlook` uses).
+   - **At risk**: each paying account is projected on its own, never pooled with other accounts. Walking that account's bills in due-date order (same-day bills smallest first), a bill is at risk when the projected balance on its due date is below the bill amount. A bill with several due dates in the window is at risk if any one is. Otherwise **covered**.
+   - **Unchecked**: due in the window but not evaluable (no amount, no `paidFrom`, `paidFrom` not an open account, or no balance). Neither covered nor at risk.
+   - Amounts and balances are compared inside the process and never emitted.
+4. `budget_funding` — title from `meta.band`. Summary `N over, M under, K on.` (group counts, month in view) or `No group plans to compare yet.` Meta: `band` `hold`|`partial`|`funded`, `overGroups`, `underGroups`, `onGroups` (omitted when there are no groups). The percent is mapped internally and is not emitted.
+5. `variance_flag` — category **group** label and `meta.direction` `over`|`under`|`on`. Title `<group> is over|under|on plan`. No amounts. One item per group with a plan or spend: over first, then under, then on. `on` means remaining is exactly zero for a group that has a budget or spend; empty groups are not listed.
 
 `meta.cacheAge` (whole seconds) is freshness, not a kind field. It is present when the cache has a `pulledAt`.
 

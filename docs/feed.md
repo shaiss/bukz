@@ -69,6 +69,12 @@ Never put these in titles, summaries, meta, errors, or logs: payees, merchants, 
 
 `buildFeed` drops a payload that trips those checks and returns generic `error` placeholders instead. It does not echo what matched.
 
+One narrow exception to the name check: a variance item carries its category-group label in three places the builder writes (title `<group> is over|under`, the id slug, `meta.group`). When all three have exactly that shape and the label is a real group in the cache, the label is masked for the payee/account/category-name substring check only, so a category called "Food" does not seal a group called "Food & Dining". The same text anywhere else (summary, another meta key, a different title) still hits, and `$`, decimal, email, phone, uuid, secret-marker and liability checks always run on the unmasked payload.
+
+## Process log
+
+Each authorized `GET /api/feed/recent` that returns 200 writes one JSON line to stdout: `{"feed":{"items":N,"ok":N,"stub":N,"error":N,"sealed":false,"builderError":false,"trips":[],"forbiddenHits":0}}`. `trips` lists fixed check names (`$`, `decimal-amount`, `fundedPct`, `rta`, `email`, `phone`, `secret-marker`, `uuid`, `forbidden-string`, `liability-copy`); `forbiddenHits` is a count. It never contains a matched value, id, header, path, or query string. Nothing is added to the response body. `sealed: true` with `error` equal to `items` means the payload was replaced by placeholders; `builderError: true` means the item builder threw.
+
 ## Run
 
 ```sh

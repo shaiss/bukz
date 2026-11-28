@@ -13,6 +13,7 @@ const COMMANDS = {
   rules: () => import('../src/commands/rules.mjs'),
   'rule-check': () => import('../src/commands/rule-check.mjs'),
   uncategorized: () => import('../src/commands/uncategorized.mjs'),
+  'payee-match': () => import('../src/commands/payee-match.mjs'),
   match: () => import('../src/commands/match.mjs'),
   ghosts: () => import('../src/commands/ghosts.mjs'),
   drift: () => import('../src/commands/drift.mjs'),
@@ -61,6 +62,24 @@ Analysis (read from the cache; all output is JSON)
                     --rules FILE (demo: fixtures/rules.json)
                     --violations-only  omit correct matches from output
   uncategorized   Inbox rows (null/empty/"Uncategorized"/null categoryId) + unapproved
+  payee-match     Propose categories for the uncategorized backlog (READ-ONLY;
+                  proposals only — nothing is written). Ranked by the accounts
+                  and payees with the most uncategorized rows. Each proposal
+                  carries a confidence and the rule that matched (curated-exact,
+                  curated-normalized, history-exact, history-normalized,
+                  history-fuzzy). Confidence below 0.70 is marked lowConfidence
+                  and still listed. Zelle/Venmo/Cash App/PayPal/transfers to
+                  people are never matched: status "review". Also reports
+                  precision + coverage per confidence threshold on held-out
+                  approved history.
+                    --account <id|name|fragment> (repeatable)  --rules FILE
+                    --min-confidence 0..1 (default 0; hides, does not label)
+                    --min-similarity 0..1 (default 0.8)
+                    --holdout F (default 0.2; must be > 0 and < 1)
+                    --top N (default 100)  --no-evaluate
+                    Apply one row at a time with recategorize (dry-run, then
+                    --yes). No batch apply. Docs: docs/payee-match.md
+                    Demo: payee-match --in fixtures/payee-match.json
   match           Find transactions matching a receipt
                     --amount 42.50 --date YYYY-MM-DD [--window DAYS] [--payee TEXT]
 
@@ -112,6 +131,8 @@ Feed (read-only; for famdash — not the dashboard)
                   No dollar figures in v0. ?amounts=1 is the only future
                   unlock and does not add figures yet. fundedPct is never
                   emitted. One cash_outlook; light is in the summary only.
+                  Logs one counts-only JSON line per 200 (items by status, seal
+                  check names tripped); never values or headers.
                     --port N (default 7801, or BUKZ_FEED_PORT)
                     --host HOST (default 127.0.0.1, or BUKZ_FEED_HOST)
                     --allow-non-loopback

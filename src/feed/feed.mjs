@@ -455,7 +455,10 @@ function varianceItems({ flags, month, occurredAt, status, age }) {
 }
 
 // Red only, and only for an already-negative open account. Closed accounts
-// and missing/non-numeric balances are ignored. Used when bills are not real.
+// and missing/non-numeric balances are ignored. Account type is not a filter:
+// same as outlook, every open account is included and the signed balance is
+// used as stored (a credit or liability account that owes is already negative).
+// Used when bills are not real.
 function currentShortLight(cache) {
   const short = openAccounts(cache).some(
     (a) => typeof a.balance === 'number' && Number.isFinite(a.balance) && toCents(a.balance) < 0

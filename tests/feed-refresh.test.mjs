@@ -22,7 +22,7 @@ import {
   refreshLog,
   startPullRefresh,
 } from '../src/feed/refresh.mjs';
-import { serveRefreshPlan } from '../src/commands/feed-serve.mjs';
+import { pullForRefresh, serveRefreshPlan } from '../src/commands/feed-serve.mjs';
 import { CACHE_PATH } from '../src/data.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
@@ -634,4 +634,113 @@ test('serveRefreshPlan: --provider is passed through and a mismatch disables ref
   assert.equal(mismatched.enabled, false);
   assert.equal(mismatched.provider, null);
   assert.equal(mismatched.reason, 'provider');
+});
+
+test('startPullRefresh: a provider abort is logged with the locked reason and no echo', async () => {
+  const clock = createClock();
+  const logs = [];
+  const planted = 'planted-provider-token';
+  const handle = startPullRefresh({
+    intervalHours: 1,
+    pull: async () => {
+      const err = new Error(`refresh refused ${planted}`);
+      err.reason = 'provider';
+      throw err;
+    },
+    log: (row) => logs.push(row),
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+  });
+  clock.advance(1 * HOUR);
+  await Promise.resolve();
+  assert.deepEqual(logs, [PROVIDER_REFRESH_DISABLED]);
+  assert.equal(JSON.stringify(logs).includes(planted), false);
+  await handle.stop();
+});
+
+test('pullForRefresh: a provider switch mid-refresh is not overwritten', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bukz-refresh-'));
+  const cachePath = join(dir, 'transactions.json');
+  const started = {
+    pulledAt: '2026-11-16T15:58:00.000Z',
+    provider: 'ynab',
+    since: '2025-11-16',
+    cursor: 3,
+    categories: [{ id: 'c1', name: 'Example Category' }],
+    transactions: [{
+      id: 't-example-old',
+      date: '2026-10-01',
+      amount: -2,
+      payee: 'Example Store',
+      category: 'Example Category',
+      categoryId: 'c1',
+      account: 'Example Account',
+      transfer: false,
+      provider: 'ynab',
+    }],
+  };
+  saveCache(started, cachePath);
+  let release;
+  let startedFetch;
+  const fetchGate = new Promise((resolve) => { startedFetch = resolve; });
+  const hold = new Promise((resolve) => { release = resolve; });
+  const provider = fakeProvider({
+    async fetchTransactions() {
+      startedFetch();
+      await hold;
+      return {
+        transactions: [{
+          id: 't-example-new',
+          date: '2026-11-01',
+          amount: -1,
+          payee: 'Example Store',
+          category: 'Example Category',
+          categoryId: 'c1',
+          account: 'Example Account',
+          transfer: false,
+          provider: 'ynab',
+        }],
+        knowledge: 9,
+        deleted: new Set(),
+      };
+    },
+  });
+  const switched = {
+    pulledAt: '2026-11-30T14:00:00.000Z',
+    provider: 'xero',
+    since: '2025-11-16',
+    cursor: null,
+    categories: [{ id: 'c-x', name: 'Example Category' }],
+    transactions: [{
+      id: 't-example-xero',
+      date: '2026-10-15',
+      amount: -3,
+      payee: 'Example Store',
+      category: 'Example Category',
+      categoryId: 'c-x',
+      account: 'Example Account',
+      transfer: false,
+      provider: 'xero',
+    }],
+  };
+  try {
+    const pending = pullForRefresh(provider, cachePath);
+    await fetchGate;
+    saveCache(switched, cachePath);
+    const afterSwitch = readFileSync(cachePath, 'utf8');
+    release();
+    await assert.rejects(pending, (err) => {
+      assert.equal(err.reason, 'provider');
+      assert.equal(String(err.message).includes('xero'), false);
+      assert.equal(String(err.message).includes('ynab'), false);
+      return true;
+    });
+    assert.equal(readFileSync(cachePath, 'utf8'), afterSwitch);
+    const saved = loadData({ in: cachePath });
+    assert.equal(saved.provider, 'xero');
+    assert.equal(saved.transactions[0].id, 't-example-xero');
+    assert.equal(saved.transactions.some((row) => row.id === 't-example-new'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

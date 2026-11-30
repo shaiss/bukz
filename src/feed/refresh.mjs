@@ -93,8 +93,10 @@ export function startPullRefresh({
     try {
       const result = await pull();
       log(refreshLog(result, true));
-    } catch {
-      log(refreshLog(null, false));
+    } catch (err) {
+      // Locked shape only. A mid-refresh provider change uses the same
+      // reason line as a startup disable; other failures stay { ok: false }.
+      log(err?.reason === 'provider' ? PROVIDER_REFRESH_DISABLED : refreshLog(null, false));
     } finally {
       inFlight = false;
       inFlightPromise = null;

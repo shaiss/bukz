@@ -138,19 +138,35 @@ export function peekCacheProvider(dataPath, {
   }
 }
 
-// Re-check the on-disk provider just before a tick so a cache that
-// appeared or switched after startup is never cross-written. Errors
-// are swallowed by startPullRefresh and logged as { ok: false } with
-// no provider names or error text.
-async function pullForRefresh(provider, dataPath) {
+// Re-check the on-disk provider at tick start and again immediately
+// before the cache rename, so a cache that appeared or switched after
+// startup — or during the fetch — is never cross-written. A provider
+// abort is tagged so startPullRefresh logs the locked reason line.
+// No provider names or error text are echoed.
+export async function pullForRefresh(provider, dataPath) {
   if (!provider || typeof provider.fetchTransactions !== 'function') {
-    throw new Error('refresh provider unavailable');
+    throw providerUnavailable();
   }
   const peeked = peekCacheProvider(dataPath);
   if (peeked.cacheExists && peeked.cacheProvider !== provider.name) {
-    throw new Error('refresh provider unavailable');
+    throw providerUnavailable();
   }
-  return pullCache({ provider, cachePath: dataPath });
+  return pullCache({
+    provider,
+    cachePath: dataPath,
+    beforeCommit() {
+      const again = peekCacheProvider(dataPath);
+      if (again.cacheExists && again.cacheProvider !== provider.name) {
+        throw providerUnavailable();
+      }
+    },
+  });
+}
+
+function providerUnavailable() {
+  const err = new Error('refresh provider unavailable');
+  err.reason = 'provider';
+  return err;
 }
 
 // Loopback is the only bind that starts with no extra intent. Anything else

@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, unlinkSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { ROOT } from './env.mjs';
 
@@ -12,24 +13,33 @@ export const CACHE_PATH = resolve(ROOT, 'data', 'transactions.json');
 // refreshed whole on every pull by providers that expose them (YNAB); providers
 // without the capability omit the keys.
 
-// Atomic write: stage to a temp file, then rename over the target. A plain
-// writeFileSync truncates the target *before* writing, so an interrupted pull
-// (Ctrl-C, crash) would corrupt the whole cache. rename is atomic on the same
-// filesystem, so the cache is either the old version or the new one — never half.
-// On Windows, renaming over an existing target can transiently fail with EPERM
-// if another reader has it open; one retry after a beat covers that.
+// Atomic write: stage to a unique temp file in the same directory, then
+// rename over the target. A plain writeFileSync truncates the target
+// *before* writing, so an interrupted pull (Ctrl-C, crash) would corrupt
+// the whole cache. The staging name is `<cache>.<pid>.<random>.tmp` so a
+// timer refresh and a manual `pull` never share a file. rename is atomic
+// on the same filesystem, so the cache is either the old version or the
+// new one — never half. The temp file is removed if the write, an
+// optional beforeCommit hook, or the rename fails.
+// On Windows, renaming over an existing target can transiently fail with
+// EPERM if another reader has it open; one retry after a beat covers that.
 // `path` is for tests; callers use the default cache location.
-export function saveCache(data, path = CACHE_PATH) {
+export function saveCache(data, path = CACHE_PATH, { beforeCommit } = {}) {
   const dir = resolve(path, '..');
   mkdirSync(dir, { recursive: true });
-  const tmp = path + '.tmp';
-  writeFileSync(tmp, JSON.stringify(data, null, 2));
-  const swap = () => renameSync(tmp, path);
+  const tmp = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    swap();
+    writeFileSync(tmp, JSON.stringify(data, null, 2));
+    if (typeof beforeCommit === 'function') beforeCommit();
+    try {
+      renameSync(tmp, path);
+    } catch (err) {
+      if (err.code !== 'EPERM') throw err;
+      renameSync(tmp, path); // one retry handles a transiently-held target
+    }
   } catch (err) {
-    if (err.code !== 'EPERM') throw err;
-    swap(); // one retry handles a transiently-held target
+    try { unlinkSync(tmp); } catch { /* missing, or already renamed */ }
+    throw err;
   }
 }
 

@@ -24,6 +24,7 @@ export async function pullCache({
   since,
   now = () => new Date(),
   cachePath = CACHE_PATH,
+  beforeCommit,
 } = {}) {
   if (!provider || typeof provider.fetchTransactions !== 'function') {
     throw new Error('pullCache requires a provider');
@@ -89,7 +90,7 @@ export async function pullCache({
     accounts,
     budgetMonths,
     transactions,
-  }, cachePath);
+  }, cachePath, { beforeCommit });
 
   return {
     provider: provider.name,

@@ -33,6 +33,15 @@ export function saveCache(data, path = CACHE_PATH) {
   }
 }
 
+// Local edits (assign, recategorize) write the cache but never stamp a new
+// pull time. Only `pull` sets `pulledAt`. A patch cannot override it.
+export function saveLocalEdit(cache, patch = {}, path = CACHE_PATH) {
+  const pulledAt = cache?.pulledAt;
+  const next = { ...cache, ...patch, pulledAt };
+  if (pulledAt === undefined) delete next.pulledAt;
+  saveCache(next, path);
+}
+
 export function loadData(opts = {}) {
   const path = opts.in ? resolve(process.cwd(), opts.in) : CACHE_PATH;
   if (!existsSync(path)) {

@@ -123,6 +123,18 @@ test('billRisk: a blank or non-numeric amount is unchecked, not covered', () => 
   assert.deepEqual(billRisk(txns, acct, [due(''), due(25)]), { covered: 1, atRisk: 0, unchecked: 1 });
 });
 
+test('billRisk: a null, blank or non-finite paying-account balance is unchecked, not scored', () => {
+  const due = [bill('Example V', 25, 22, 'Example Acct')];
+  const acct = (balance) => [{ id: 'a', name: 'Example Acct', closed: false, balance, type: 'checking' }];
+  for (const balance of [null, undefined, '', '  ', Number.NaN, 'not-a-number']) {
+    // Number(null) is 0, which would have marked this bill at risk. It must stay unchecked.
+    assert.deepEqual(billRisk(txns, acct(balance), due), { covered: 0, atRisk: 0, unchecked: 1 }, String(balance));
+  }
+  // A numeric zero is a usable balance: a $25 bill is at risk, a $0 bill is covered.
+  assert.deepEqual(billRisk(txns, acct(0), due), { covered: 0, atRisk: 1, unchecked: 0 });
+  assert.deepEqual(billRisk(txns, acct('100'), [bill('Example V', 25, 22, 'Example Acct')]), { covered: 1, atRisk: 0, unchecked: 0 });
+});
+
 test('bill_coverage item: counts in copy and meta, no names or amounts', () => {
   const cache = { ...cacheBase };
   const { items } = buildFeed({ cache, bills, now: NOW, limit: 50 });
@@ -218,6 +230,44 @@ test('budget_funding rolls up group over/under/on; variance rows stay over|under
   assert.equal(items.some((i) => /not available yet/.test(i.title)), false);
 });
 
+test('budget_funding counts a planned group whose label is not safe to emit, and never emits the name', () => {
+  const rejected = 'Example Group $ Label';
+  const cache = {
+    pulledAt: PULLED,
+    transactions: [
+      {
+        id: 'syn-t-rej',
+        date: '2026-11-10',
+        amount: -60,
+        payee: 'Example Shop',
+        category: 'Example Spending',
+        categoryId: 'syn-cat-1',
+        account: FLUSH,
+        transfer: false,
+      },
+      { ...txns[0], date: REF, amount: -5, category: 'Example Spending', categoryId: 'syn-cat-1' },
+    ],
+    categories: [{ id: 'syn-cat-1', name: 'Example Spending', group: rejected }],
+    accounts,
+    budgetMonths: ['2026-10', '2026-11', '2026-12'].map((month) => ({
+      month,
+      categories: [{ id: 'syn-cat-1', name: 'Example Spending', budgeted: 40 }],
+    })),
+  };
+  const { items } = buildFeed({ cache, bills: [], now: NOW, limit: 50 });
+  assert.ok(items.every((i) => i.status === 'ok'));
+  const funding = item(items, 'budget_funding');
+  assert.equal(funding.summary, '1 over, 0 under, 0 on.');
+  assert.equal(funding.meta.overGroups, '1');
+  assert.equal(funding.meta.underGroups, '0');
+  assert.equal(funding.meta.onGroups, '0');
+  const flags = items.filter((i) => i.meta.kind === 'variance_flag');
+  assert.equal(flags.length, 0);
+  const blob = JSON.stringify({ items });
+  assert.equal(blob.includes(rejected), false);
+  assert.equal(blob.includes('$'), false);
+});
+
 test('budget_funding without any group plans says so and emits no tally', () => {
   const cache = { ...cacheBase, budgetMonths: [] };
   const { items } = buildFeed({ cache, bills: [], now: NOW, limit: 50 });
@@ -225,6 +275,22 @@ test('budget_funding without any group plans says so and emits no tally', () => 
   assert.equal(funding.summary, 'No group plans to compare yet.');
   for (const key of ['overGroups', 'underGroups', 'onGroups']) assert.equal(funding.meta[key], undefined);
   assert.ok(items.every((i) => i.status === 'ok'));
+});
+
+test('uncategorized placeholder omits count: no data is not zero', () => {
+  const none = buildFeed({ cache: null, now: NOW, limit: 50 });
+  const inbox = item(none.items, 'uncategorized');
+  assert.equal(inbox.title, 'Category inbox is not available yet');
+  assert.equal(inbox.summary, 'No fresh cache to read.');
+  assert.equal(inbox.status, 'stub');
+  assert.equal(inbox.meta.count, undefined);
+  assert.ok(inbox.meta.month);
+  const empty = buildFeed({ cache: { ...cacheBase, transactions: [] }, bills: [], now: NOW, limit: 50 });
+  assert.equal(item(empty.items, 'uncategorized').meta.count, undefined);
+  // A computed zero is still a real count with the zero-count copy.
+  const zero = item(buildFeed({ cache: cacheBase, bills: [], now: NOW, limit: 50 }).items, 'uncategorized');
+  assert.equal(zero.title, '0 uncategorized');
+  assert.equal(zero.meta.count, '0');
 });
 
 test('uncategorized: count in title and summary', () => {
@@ -486,10 +552,39 @@ test('bill item: missing, unreadable, empty or malformed config omits it', () =>
     assert.equal(billsConfigIsReal(bad), false, JSON.stringify(bad));
     assert.equal(hasBillItem(buildFeed({ cache: cacheBase, bills: bad, now: NOW, limit: 50 }).items), false);
   }
+  // Unknown cadence, or monthly/manual with no usable day, is unschedulable.
+  const baseBill = { name: 'Example Z', amount: 10, paidFrom: FLUSH, active: true };
+  const unschedulable = [
+    { ...baseBill, cadence: 'daily', dayOfMonth: 15 },
+    { ...baseBill, cadence: 'monthly' },
+    { ...baseBill, cadence: 'manual' },
+    { ...baseBill, cadence: 'monthly', dayOfMonth: 0 },
+    { ...baseBill, cadence: 'monthly', dayOfMonth: 32 },
+    { ...baseBill, cadence: 'monthly', dayOfMonth: 15.5 },
+    { ...baseBill, cadence: 'monthly', dayOfMonth: '15.5' },
+    { ...baseBill, cadence: 'monthly', dayOfMonth: '' },
+    { ...baseBill, cadence: 'quarterly', dayOfMonth: 15, month: 0 },
+    { ...baseBill, cadence: 'annual', dayOfMonth: 15, month: 13 },
+    { ...baseBill, cadence: 'annual', dayOfMonth: 15, month: 6.5 },
+    { ...baseBill, cadence: 'quarterly', dayOfMonth: 0, month: 6 },
+    { ...baseBill, cadence: '', dayOfMonth: 15 },
+    [{ ...baseBill, cadence: 'monthly', dayOfMonth: 15 }, { ...baseBill, cadence: 'daily', dayOfMonth: 15 }],
+  ];
+  for (const bad of unschedulable) {
+    const list = Array.isArray(bad) && !bad.cadence ? bad : [bad];
+    assert.equal(billsConfigIsReal(list), false, JSON.stringify(bad));
+    const { items } = buildFeed({ cache: cacheBase, bills: list, now: NOW, limit: 50 });
+    assert.equal(hasBillItem(items), false);
+  }
   // A well-formed bill with a missing amount is still a real config (counts as unchecked, not omitted).
   const variable = [{ ...bills[0], amount: null }];
   assert.equal(billsConfigIsReal(variable), true);
   assert.equal(hasBillItem(buildFeed({ cache: cacheBase, bills: variable, now: NOW, limit: 50 }).items), true);
+  // Known cadences with valid integers (including numeric strings) still pass.
+  assert.equal(billsConfigIsReal([{ ...baseBill, cadence: 'monthly', dayOfMonth: '15' }]), true);
+  assert.equal(billsConfigIsReal([{ ...baseBill, cadence: 'manual', dayOfMonth: 1 }]), true);
+  assert.equal(billsConfigIsReal([{ ...baseBill, cadence: 'quarterly', dayOfMonth: 31, month: 12 }]), true);
+  assert.equal(billsConfigIsReal([{ ...baseBill, dayOfMonth: 15 }]), true); // omitted cadence is monthly
 });
 
 test('feed http: demo, missing and no bills path omit the bill item; a real file emits it', async (t) => {

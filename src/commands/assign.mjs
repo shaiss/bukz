@@ -1,5 +1,5 @@
 import { parse, out, num } from '../cli.mjs';
-import { loadData, saveCache } from '../data.mjs';
+import { loadData, saveLocalEdit } from '../data.mjs';
 import { getProvider } from '../providers/index.mjs';
 import { planAssign, planMonthFunding } from '../analysis/budget.mjs';
 import { toCents, fromCents } from '../analysis/money.mjs';
@@ -72,7 +72,7 @@ export async function run(argv) {
       applied.push({ category: row.category, budgeted: result.category.budgeted });
       if (!opts.in) mergeBudgetMonth(cache, opts.month, result.category);
     }
-    if (!opts.in) saveCache({ ...cache, pulledAt: new Date().toISOString() });
+    if (!opts.in) saveLocalEdit(cache);
     out({ meta: metaOf(cache, provider), applied: true, status: 'done', plan, applied });
     return;
   }
@@ -101,7 +101,7 @@ export async function run(argv) {
   const result = await provider.assignBudget({ month: opts.month, categoryId: plan.categoryId, amount });
   if (!opts.in) {
     mergeBudgetMonth(cache, opts.month, result.category);
-    saveCache({ ...cache, pulledAt: new Date().toISOString() });
+    saveLocalEdit(cache);
   }
   out({ meta: metaOf(cache, provider), applied: true, status: 'done', plan: { ...plan, newBudgeted: result.category.budgeted } });
 }

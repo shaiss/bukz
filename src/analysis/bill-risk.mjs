@@ -35,7 +35,9 @@ export function billRisk(transactions, accounts = [], bills = [], { days = 14 } 
     dueBills.add(index);
     const account = bill.paidFrom ? open.get(bill.paidFrom) : null;
     const amount = usableAmount(bill.amount);
-    if (!account || amount == null || !Number.isFinite(Number(account.balance))) {
+    const balance = account ? usableAmount(account.balance) : null;
+    // A null, blank, or non-finite balance is not a number (Number(null) is 0).
+    if (!account || amount == null || balance == null) {
       unchecked.add(index);
       return;
     }
@@ -47,7 +49,7 @@ export function billRisk(transactions, accounts = [], bills = [], { days = 14 } 
   const atRisk = new Set();
   for (const [name, rows] of events) {
     rows.sort((a, b) => a.date.localeCompare(b.date) || a.cents - b.cents || a.index - b.index);
-    let running = toCents(open.get(name).balance);
+    let running = toCents(usableAmount(open.get(name).balance));
     for (const row of rows) {
       running -= row.cents;
       if (running < 0) atRisk.add(row.index);

@@ -1,5 +1,5 @@
 import { parse, out } from '../cli.mjs';
-import { loadData, saveCache, mergeTransactions } from '../data.mjs';
+import { loadData, saveLocalEdit, mergeTransactions } from '../data.mjs';
 import { getProvider } from '../providers/index.mjs';
 import { resolveCategory, findTransaction, planChange } from '../analysis/recategorize.mjs';
 
@@ -67,7 +67,7 @@ export async function run(argv) {
   // transaction over the old row; bump the cursor if YNAB gave new knowledge.
   if (!opts.in) {
     const updated = mergeTransactions(cache.transactions, [result.transaction].flat());
-    saveCache({ ...cache, pulledAt: new Date().toISOString(), cursor: result.serverKnowledge ?? cache.cursor, transactions: updated });
+    saveLocalEdit(cache, { cursor: result.serverKnowledge ?? cache.cursor, transactions: updated });
   }
 
   out({

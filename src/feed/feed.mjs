@@ -426,8 +426,15 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
       ? billItem({ cache, bills, windowDays, ref, occurredAt, status, age })
       : null,
     fundingItem({ cache, flags, occurredAt, status, age }),
-    // Variance rows stay over|under only; at-plan groups appear in the rollup count.
-    ...varianceItems({ flags: flags.filter((f) => f.direction !== 'on'), month, occurredAt, status, age }),
+    // Variance rows stay over|under only, and only for groups whose label is
+    // safe to emit; at-plan and rejected labels still count in the rollup.
+    ...varianceItems({
+      flags: flags.filter((f) => f.direction !== 'on' && f.group),
+      month,
+      occurredAt,
+      status,
+      age,
+    }),
   ];
   return items.filter(Boolean);
 }
@@ -487,17 +494,41 @@ export function billsConfigIsReal(bills) {
   return !bills.some((bill) => bill.demo === true);
 }
 
+const BILL_CADENCES = new Set(['weekly', 'biweekly', 'quarterly', 'annual', 'monthly', 'manual']);
+
 function billEntryIsWellFormed(bill) {
   if (bill == null || typeof bill !== 'object' || Array.isArray(bill)) return false;
-  const cadence = bill.cadence;
-  if (cadence === 'weekly' || cadence === 'biweekly') return Boolean(bill.anchor);
-  if (cadence === 'quarterly' || cadence === 'annual') {
-    return bill.dayOfMonth != null && bill.month != null;
+  // Omitted cadence is monthly (same as occurrences). Any other unknown value
+  // is unschedulable, including "daily" or a blank/non-string cadence.
+  const cadence = bill.cadence === undefined ? 'monthly' : bill.cadence;
+  if (typeof cadence !== 'string' || !BILL_CADENCES.has(cadence)) return false;
+  if (cadence === 'weekly' || cadence === 'biweekly') {
+    return typeof bill.anchor === 'string' && Boolean(bill.anchor.trim());
   }
-  if (cadence === 'manual') return true;
-  // Monthly, or omitted cadence (occurrences treats that as monthly).
-  const day = Number(bill.dayOfMonth);
-  return Number.isFinite(day) && day > 0;
+  if (cadence === 'quarterly' || cadence === 'annual') {
+    return isDayOfMonth(bill.dayOfMonth) && isMonth(bill.month);
+  }
+  // monthly or manual: a usable dayOfMonth is required.
+  return isDayOfMonth(bill.dayOfMonth);
+}
+
+// Integers only: numeric strings like "15" are ok; "15.5", 15.5, 0, and
+// out-of-range values are not.
+function isDayOfMonth(value) {
+  return isIntInRange(value, 1, 31);
+}
+
+function isMonth(value) {
+  return isIntInRange(value, 1, 12);
+}
+
+function isIntInRange(value, min, max) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) return false;
+    value = Number(trimmed);
+  }
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
 }
 
 function billItem({ cache, bills, windowDays, ref, occurredAt, status, age }) {
@@ -626,21 +657,32 @@ function groupVariance(cache, fallbackMonth) {
   );
   const cents = new Map();
   const planned = new Set(); // groups with any budget or spend this month
+  const emitName = new Map(); // raw label -> safe label, or null if rejected
   for (const row of report.categories) {
-    const group = safeGroup(groupByName.get(row.category));
-    if (!group) continue;
-    cents.set(group, (cents.get(group) ?? 0) + toCents(row.remaining));
-    if (toCents(row.budgeted) !== 0 || toCents(row.actual) !== 0) planned.add(group);
+    const raw = typeof groupByName.get(row.category) === 'string' ? groupByName.get(row.category).trim() : '';
+    if (!raw) continue;
+    // Always roll the group into the counts. A label that safeGroup rejects
+    // still contributes to over/under/on, but its name is never emitted.
+    if (!emitName.has(raw)) emitName.set(raw, safeGroup(raw));
+    cents.set(raw, (cents.get(raw) ?? 0) + toCents(row.remaining));
+    if (toCents(row.budgeted) !== 0 || toCents(row.actual) !== 0) planned.add(raw);
   }
   const flags = [];
-  for (const [group, c] of cents) {
+  for (const [raw, c] of cents) {
     // At plan (exactly zero remaining) counts only for a group that has a
     // budget or spend; an empty group is not "on plan", it is just empty.
-    if (c === 0 && !planned.has(group)) continue;
-    flags.push({ group, direction: c < 0 ? 'over' : c > 0 ? 'under' : 'on' });
+    if (c === 0 && !planned.has(raw)) continue;
+    flags.push({
+      group: emitName.get(raw), // null when the label is not safe to emit
+      direction: c < 0 ? 'over' : c > 0 ? 'under' : 'on',
+    });
   }
   const order = { over: 0, under: 1, on: 2 };
-  flags.sort((a, b) => order[a.direction] - order[b.direction] || a.group.localeCompare(b.group));
+  flags.sort(
+    (a, b) =>
+      order[a.direction] - order[b.direction] ||
+      (a.group && b.group ? a.group.localeCompare(b.group) : a.group ? -1 : b.group ? 1 : 0)
+  );
   return flags;
 }
 
@@ -682,7 +724,7 @@ function placeholderItems(now, status) {
       summary: 'No fresh cache to read.',
       occurredAt,
       status,
-      meta: { kind: 'uncategorized', count: '0', month },
+      meta: { kind: 'uncategorized', month },
     }),
     feedItem({
       id: 'bukz:bill_coverage:stub',

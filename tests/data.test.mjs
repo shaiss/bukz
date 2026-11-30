@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { saveCache, mergeTransactions, loadData, meta } from '../src/data.mjs';
+import { saveCache, saveLocalEdit, mergeTransactions, loadData, meta } from '../src/data.mjs';
 
 // ── mergeTransactions ────────────────────────────────────────────────
 // This is the heart of incremental pull: applying a delta to the cache. A bug
@@ -109,6 +109,39 @@ test('saveCache: overwriting an existing cache does not corrupt it', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('saveLocalEdit: preserves pulledAt and ignores a stamped patch', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bukz-cache-'));
+  try {
+    const target = join(dir, 'transactions.json');
+    const original = '2026-07-09T00:00:00.000Z';
+    const cache = {
+      pulledAt: original,
+      provider: 'test',
+      transactions: [tx('1', '2026-01-01', -10)],
+    };
+    saveLocalEdit(cache, { pulledAt: '2099-01-01T00:00:00.000Z', transactions: [tx('2', '2026-01-02', -20)] }, target);
+    const after = JSON.parse(readFileSync(target, 'utf8'));
+    assert.equal(after.pulledAt, original);
+    assert.equal(after.transactions[0].id, '2');
+    // A cache with no pulledAt does not invent one.
+    const bare = { provider: 'test', transactions: [tx('3', '2026-01-03', -30)] };
+    saveLocalEdit(bare, { pulledAt: '2099-01-01T00:00:00.000Z' }, target);
+    assert.equal('pulledAt' in JSON.parse(readFileSync(target, 'utf8')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('assign and recategorize do not stamp a new pulledAt on save', () => {
+  const assign = readFileSync(new URL('../src/commands/assign.mjs', import.meta.url), 'utf8');
+  const recategorize = readFileSync(new URL('../src/commands/recategorize.mjs', import.meta.url), 'utf8');
+  assert.match(assign, /saveLocalEdit\(/);
+  assert.match(recategorize, /saveLocalEdit\(/);
+  assert.doesNotMatch(assign, /pulledAt:\s*new Date/);
+  assert.doesNotMatch(recategorize, /pulledAt:\s*new Date/);
 });
 
 // ── loadData filtering ───────────────────────────────────────────────

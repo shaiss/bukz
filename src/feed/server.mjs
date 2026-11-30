@@ -71,7 +71,7 @@ async function handle(req, res, opts) {
 
   const cache = await readJson(opts.dataPath);
   const bills = (await readJson(opts.billsPath)) ?? [];
-  const { items, fetchedAt, diagnostics } = buildFeedDetailed({
+  const { items, fetchedAt, pulledAt, diagnostics } = buildFeedDetailed({
     cache,
     bills,
     now: opts.now(),
@@ -85,7 +85,9 @@ async function handle(req, res, opts) {
   } catch {
     // ignore
   }
-  sendJson(res, 200, { items, fetchedAt });
+  const body = { items, fetchedAt };
+  if (pulledAt) body.pulledAt = pulledAt;
+  sendJson(res, 200, body);
 }
 
 async function readJson(path) {

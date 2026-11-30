@@ -11,6 +11,7 @@ import { monthAhead } from '../analysis/budget.mjs';
 import { toCents } from '../analysis/money.mjs';
 import { newestDate } from '../analysis/period.mjs';
 import { isUncategorized } from '../analysis/categorization.mjs';
+import { billRisk } from '../analysis/bill-risk.mjs';
 
 export { isUncategorized };
 
@@ -50,6 +51,8 @@ const FEED_SAFE_PHRASES = [
   'Scheduled-bill coverage for the window.',
   'Month-ahead funding band.',
   'Category group compared with its plan.',
+  'Nothing is missing a category this month.',
+  'No group plans to compare yet.',
   'Category inbox is not available yet',
   'No fresh cache to read.',
   'Bill coverage is not available yet',
@@ -138,8 +141,10 @@ export function cacheFreshness(pulledAt, now = new Date()) {
 }
 
 export function buildFeed(opts = {}) {
-  const { items, fetchedAt } = buildFeedDetailed(opts);
-  return { items, fetchedAt };
+  const { items, fetchedAt, pulledAt } = buildFeedDetailed(opts);
+  const body = { items, fetchedAt };
+  if (pulledAt) body.pulledAt = pulledAt;
+  return body;
 }
 
 /**
@@ -179,11 +184,26 @@ export function buildFeedDetailed({
   const liability = liabilityInCopy(items);
   const sealed = Boolean(hits.length || liability);
   const finalItems = (sealed ? placeholderItems(now, 'error') : items).slice(0, cap);
+  const body = { items: finalItems, fetchedAt };
+  // Contract addition: when the cache was last pulled, as its own envelope
+  // field (item occurredAt stays the newest transaction date). Omitted on
+  // placeholder responses (no cache, no dated transactions, builder error, or seal).
+  const pulledAt =
+    usable && !isPlaceholderFeed(finalItems) ? isoOrNull(cache.pulledAt) : null;
+  if (pulledAt) body.pulledAt = pulledAt;
   return {
-    items: finalItems,
-    fetchedAt,
+    ...body,
     diagnostics: feedDiagnostics({ items: finalItems, hits, liability, sealed, builderError }),
   };
+}
+
+function isPlaceholderFeed(items) {
+  return (items ?? []).some((item) => item?.id === 'bukz:cash_outlook:stub');
+}
+
+function isoOrNull(value) {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 /** Counts and fixed category names only. Safe for a process log. */
@@ -277,13 +297,17 @@ export function scrubSafeFeedHaystack(blob) {
   // Variance titles are `${group} is over|under` — scrub only that locked suffix.
   s = s.replace(/ is over\b/gi, ' ');
   s = s.replace(/ is under\b/gi, ' ');
+  // Count templates: exact shape only, digits required.
+  s = s.replace(/\b\d+ rows? this month (?:has|have) no category\./gi, ' ');
+  s = s.replace(/\b\d+ covered, \d+ at risk, over \d+ days\./gi, ' ');
+  s = s.replace(/\b\d+ over, \d+ under, \d+ on\./gi, ' ');
   // Enum values only when JSON-encoded, never bare words in copy.
   for (const token of FEED_SAFE_ENUMS) {
     s = s.replaceAll(new RegExp(`"${escapeRegExp(token)}"`, 'gi'), '""');
   }
   // Meta / item keys only (quoted key form).
   s = s.replace(
-    /"(kind|count|month|coverage|band|direction|group|source|title|summary|status|id|meta|items|fetchedAt|occurredAt)"\s*:/gi,
+    /"(kind|count|month|coverage|band|direction|group|source|title|summary|status|id|meta|items|fetchedAt|occurredAt|coveredCount|atRiskCount|overGroups|underGroups|onGroups)"\s*:/gi,
     ' '
   );
   // Ids / occurredAt / meta.month are expected structural dates, not payee leaks.
@@ -392,13 +416,25 @@ function itemsFromCache({ cache, bills, now, status, fresh, windowDays }) {
   const occurredAt = `${ref}T00:00:00.000Z`;
   const month = ref.slice(0, 7);
   const age = fresh.cacheAge;
+  const flags = groupVariance(cache, month);
 
   const items = [
     cashItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
     uncategorizedItem({ txns, month, occurredAt, status, age }),
-    billItem({ cache, bills, windowDays, ref, occurredAt, status, age }),
-    fundingItem({ cache, occurredAt, status, age }),
-    ...varianceItems({ cache, month, occurredAt, status, age }),
+    // Omitted unless a real bills config is loaded (see billsConfigIsReal).
+    billsConfigIsReal(bills)
+      ? billItem({ cache, bills, windowDays, ref, occurredAt, status, age })
+      : null,
+    fundingItem({ cache, flags, occurredAt, status, age }),
+    // Variance rows stay over|under only, and only for groups whose label is
+    // safe to emit; at-plan and rejected labels still count in the rollup.
+    ...varianceItems({
+      flags: flags.filter((f) => f.direction !== 'on' && f.group),
+      month,
+      occurredAt,
+      status,
+      age,
+    }),
   ];
   return items.filter(Boolean);
 }
@@ -426,8 +462,11 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
   ).length;
   return feedItem({
     id: `bukz:uncategorized:${month}`,
-    title: 'Transactions are missing a category',
-    summary: 'Rows in the focus month with no category.',
+    title: `${count} uncategorized`,
+    summary:
+      count === 0
+        ? 'Nothing is missing a category this month.'
+        : `${count} ${count === 1 ? 'row this month has' : 'rows this month have'} no category.`,
     occurredAt,
     status,
     meta: {
@@ -439,19 +478,93 @@ function uncategorizedItem({ txns, month, occurredAt, status, age }) {
   });
 }
 
+/**
+ * A bills config is "real" when it is a non-empty list and no entry carries
+ * the explicit `demo: true` marker (set on every entry of fixtures/bills.json).
+ * Any marked entry makes the whole config demo, so a mixed file is never shown
+ * as real. A missing, unreadable, or empty config is not real either. The feed
+ * omits the bill_coverage item for those, so demo data never reads as a
+ * "0 covered, 0 at risk" result.
+ */
+export function billsConfigIsReal(bills) {
+  if (!Array.isArray(bills) || bills.length === 0) return false;
+  // Fail closed: one null, non-object, or unschedulable entry makes the
+  // whole config ineligible, so a bad file never emits "0 covered, 0 at risk".
+  if (!bills.every(billEntryIsWellFormed)) return false;
+  return !bills.some((bill) => bill.demo === true);
+}
+
+const BILL_CADENCES = new Set(['weekly', 'biweekly', 'quarterly', 'annual', 'monthly', 'manual']);
+
+function billEntryIsWellFormed(bill) {
+  if (bill == null || typeof bill !== 'object' || Array.isArray(bill)) return false;
+  // Omitted cadence is monthly (same as occurrences). Any other unknown value
+  // is unschedulable, including "daily" or a blank/non-string cadence.
+  const cadence = bill.cadence === undefined ? 'monthly' : bill.cadence;
+  if (typeof cadence !== 'string' || !BILL_CADENCES.has(cadence)) return false;
+  if (cadence === 'weekly' || cadence === 'biweekly') {
+    return typeof bill.anchor === 'string' && Boolean(bill.anchor.trim());
+  }
+  if (cadence === 'quarterly' || cadence === 'annual') {
+    return isDayOfMonth(bill.dayOfMonth) && isMonth(bill.month);
+  }
+  // monthly or manual: a usable dayOfMonth is required.
+  return isDayOfMonth(bill.dayOfMonth);
+}
+
+// Integers only: numeric strings like "15" are ok; "15.5", 15.5, 0, and
+// out-of-range values are not.
+function isDayOfMonth(value) {
+  return isIntInRange(value, 1, 31);
+}
+
+function isMonth(value) {
+  return isIntInRange(value, 1, 12);
+}
+
+function isIntInRange(value, min, max) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) return false;
+    value = Number(trimmed);
+  }
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
 function billItem({ cache, bills, windowDays, ref, occurredAt, status, age }) {
-  const coverage = coverageBand(cache, bills, windowDays);
+  // Title and band come only from bill counts, never from outlook / cash light.
+  // at-risk > 0 → short; otherwise covered. An overdrawn account with no bill
+  // in the window does not change this item.
+  const risk = billCounts(cache, bills, windowDays);
+  if (!risk) {
+    return feedItem({
+      id: `bukz:bill_coverage:${ref}`,
+      title: 'Bill coverage is not available yet',
+      summary: 'Scheduled-bill coverage for the window.',
+      occurredAt,
+      status,
+      meta: { kind: 'bill_coverage', windowDays: String(windowDays), cacheAge: age },
+    });
+  }
+  const coverage = risk.atRisk > 0 ? 'short' : 'covered';
   return feedItem({
     id: `bukz:bill_coverage:${ref}`,
     title: BILL_TITLE[coverage],
-    summary: 'Scheduled-bill coverage for the window.',
+    summary: `${risk.covered} covered, ${risk.atRisk} at risk, over ${windowDays} days.`,
     occurredAt,
     status,
-    meta: { kind: 'bill_coverage', coverage, windowDays: String(windowDays), cacheAge: age },
+    meta: {
+      kind: 'bill_coverage',
+      coverage,
+      windowDays: String(windowDays),
+      coveredCount: risk.covered,
+      atRiskCount: risk.atRisk,
+      cacheAge: age,
+    },
   });
 }
 
-function fundingItem({ cache, occurredAt, status, age }) {
+function fundingItem({ cache, flags, occurredAt, status, age }) {
   let band = 'hold';
   let month = null;
   try {
@@ -461,18 +574,29 @@ function fundingItem({ cache, occurredAt, status, age }) {
   } catch {
     band = 'hold';
   }
+  const tally = { over: 0, under: 0, on: 0 };
+  for (const flag of flags) tally[flag.direction] += 1;
+  const any = flags.length > 0;
   return feedItem({
     id: month ? `bukz:budget_funding:${month}` : 'bukz:budget_funding:none',
     title: BAND_TITLE[band],
-    summary: 'Month-ahead funding band.',
+    summary: any
+      ? `${tally.over} over, ${tally.under} under, ${tally.on} on.`
+      : 'No group plans to compare yet.',
     occurredAt,
     status,
-    meta: { kind: 'budget_funding', band, cacheAge: age },
+    meta: {
+      kind: 'budget_funding',
+      band,
+      overGroups: any ? tally.over : undefined,
+      underGroups: any ? tally.under : undefined,
+      onGroups: any ? tally.on : undefined,
+      cacheAge: age,
+    },
   });
 }
 
-function varianceItems({ cache, month, occurredAt, status, age }) {
-  const flags = groupVariance(cache, month);
+function varianceItems({ flags, month, occurredAt, status, age }) {
   return flags.map((flag) =>
     feedItem({
       id: `bukz:variance_flag:${month}:${slug(flag.group)}`,
@@ -504,17 +628,11 @@ function cashLight(cache, bills, windowDays) {
   return 'yellow';
 }
 
-function coverageBand(cache, bills, windowDays) {
-  const accounts = openAccounts(cache);
-  if (!accounts.length) return 'watch';
+function billCounts(cache, bills, windowDays) {
   try {
-    const report = outlook(cache.transactions ?? [], cache.accounts ?? [], bills, { days: windowDays });
-    if (report.status === 'red') return 'short';
-    if (report.status === 'yellow') return 'watch';
-    if ((report.unmatchedBills ?? []).length || (report.manualWatch ?? []).length) return 'watch';
-    return 'covered';
+    return billRisk(cache.transactions ?? [], cache.accounts ?? [], bills, { days: windowDays });
   } catch {
-    return 'watch';
+    return null;
   }
 }
 
@@ -538,20 +656,32 @@ function groupVariance(cache, fallbackMonth) {
     (cache.categories ?? []).map((c) => [c.name, typeof c.group === 'string' ? c.group.trim() : ''])
   );
   const cents = new Map();
+  const planned = new Set(); // groups with any budget or spend this month
+  const emitName = new Map(); // raw label -> safe label, or null if rejected
   for (const row of report.categories) {
-    const group = safeGroup(groupByName.get(row.category));
-    if (!group) continue;
-    cents.set(group, (cents.get(group) ?? 0) + toCents(row.remaining));
+    const raw = typeof groupByName.get(row.category) === 'string' ? groupByName.get(row.category).trim() : '';
+    if (!raw) continue;
+    // Always roll the group into the counts. A label that safeGroup rejects
+    // still contributes to over/under/on, but its name is never emitted.
+    if (!emitName.has(raw)) emitName.set(raw, safeGroup(raw));
+    cents.set(raw, (cents.get(raw) ?? 0) + toCents(row.remaining));
+    if (toCents(row.budgeted) !== 0 || toCents(row.actual) !== 0) planned.add(raw);
   }
   const flags = [];
-  for (const [group, c] of cents) {
-    if (c === 0) continue;
-    flags.push({ group, direction: c < 0 ? 'over' : 'under' });
+  for (const [raw, c] of cents) {
+    // At plan (exactly zero remaining) counts only for a group that has a
+    // budget or spend; an empty group is not "on plan", it is just empty.
+    if (c === 0 && !planned.has(raw)) continue;
+    flags.push({
+      group: emitName.get(raw), // null when the label is not safe to emit
+      direction: c < 0 ? 'over' : c > 0 ? 'under' : 'on',
+    });
   }
+  const order = { over: 0, under: 1, on: 2 };
   flags.sort(
     (a, b) =>
-      (a.direction === b.direction ? 0 : a.direction === 'over' ? -1 : 1) ||
-      a.group.localeCompare(b.group)
+      order[a.direction] - order[b.direction] ||
+      (a.group && b.group ? a.group.localeCompare(b.group) : a.group ? -1 : b.group ? 1 : 0)
   );
   return flags;
 }
@@ -594,7 +724,7 @@ function placeholderItems(now, status) {
       summary: 'No fresh cache to read.',
       occurredAt,
       status,
-      meta: { kind: 'uncategorized', count: '0', month },
+      meta: { kind: 'uncategorized', month },
     }),
     feedItem({
       id: 'bukz:bill_coverage:stub',

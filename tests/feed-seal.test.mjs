@@ -71,7 +71,8 @@ test('regression: a category name that is a substring of its group label does no
     assert.equal(flag.title, `${group} is over`);
     // buildFeed (the wire shape) agrees and carries no diagnostics.
     const wire = buildFeed({ cache, bills: [], now: NOW, limit: 50 });
-    assert.deepEqual(Object.keys(wire).sort(), ['fetchedAt', 'items']);
+    assert.deepEqual(Object.keys(wire).filter((k) => k !== 'pulledAt').sort(), ['fetchedAt', 'items']);
+    if (wire.pulledAt) assert.equal(typeof wire.pulledAt, 'string');
     assert.deepEqual(wire.items, items);
   }
 });
@@ -239,7 +240,8 @@ test('feed http: each 200 logs counts and trip names only, and the wire body has
   });
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.deepEqual(Object.keys(body).sort(), ['fetchedAt', 'items']);
+  assert.deepEqual(Object.keys(body).filter((k) => k !== 'pulledAt').sort(), ['fetchedAt', 'items']);
+  if (body.pulledAt) assert.equal(typeof body.pulledAt, 'string');
   assert.ok(body.items.every((item) => item.status === 'ok'));
   assert.equal(lines.length, 1);
   assert.deepEqual(lines[0], {

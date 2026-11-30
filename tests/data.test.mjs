@@ -1,10 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { saveCache, mergeTransactions, loadData, meta } from '../src/data.mjs';
+
+const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
+
+function leftoverTmp(dir) {
+  return readdirSync(dir).filter((name) => name.endsWith('.tmp'));
+}
+
+function saveCacheInChild(cachePath, payload) {
+  const src = `
+    import { saveCache } from ${JSON.stringify(resolve(ROOT, 'src/data.mjs'))};
+    saveCache(${JSON.stringify(payload)}, process.argv[1]);
+  `;
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', src, cachePath], {
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('close', (code) => {
+      if (code === 0) resolvePromise();
+      else reject(new Error(stderr || `exit ${code}`));
+    });
+  });
+}
 
 // ── mergeTransactions ────────────────────────────────────────────────
 // This is the heart of incremental pull: applying a delta to the cache. A bug
@@ -73,9 +100,10 @@ test('merge: empty changes + empty deletes returns sorted copy of cache', () => 
 
 // ── atomic saveCache ─────────────────────────────────────────────────
 // The motivating bug: writeFileSync truncates the target before writing, so a
-// crash mid-write corrupts the whole cache. The fix stages to .tmp then renames.
-// We verify the happy path here (round-trip + no .tmp left behind); the
-// crash-mid-write guarantee is a property of rename(2), exercised by the OS.
+// crash mid-write corrupts the whole cache. The fix stages to a unique
+// `<cache>.<pid>.<random>.tmp` then renames. We verify the happy path here
+// (round-trip + no .tmp left behind); the crash-mid-write guarantee is a
+// property of rename(2), exercised by the OS.
 
 test('saveCache: round-trips data and leaves no .tmp file behind', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bukz-cache-'));
@@ -90,8 +118,9 @@ test('saveCache: round-trips data and leaves no .tmp file behind', () => {
     // Target written and parses back identically.
     const roundTrip = JSON.parse(readFileSync(target, 'utf8'));
     assert.deepEqual(roundTrip, data);
-    // No staging file left behind on success.
+    // No staging file left behind on success (fixed or unique name).
     assert.throws(() => readFileSync(target + '.tmp', 'utf8'));
+    assert.deepEqual(leftoverTmp(dir), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -105,7 +134,58 @@ test('saveCache: overwriting an existing cache does not corrupt it', () => {
     saveCache({ provider: 'test', transactions: [tx('2', '2026-01-02', -20)] }, target);
     const after = JSON.parse(readFileSync(target, 'utf8'));
     assert.equal(after.transactions[0].id, '2'); // second write wins
-    assert.throws(() => readFileSync(target + '.tmp', 'utf8')); // no leak
+    assert.throws(() => readFileSync(target + '.tmp', 'utf8')); // no leftover staging file
+    assert.deepEqual(leftoverTmp(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('saveCache: a failed beforeCommit leaves the existing cache and no tmp', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bukz-cache-'));
+  try {
+    const target = join(dir, 'transactions.json');
+    const first = { provider: 'test', transactions: [tx('1', '2026-01-01', -10)] };
+    saveCache(first, target);
+    const before = readFileSync(target, 'utf8');
+    assert.throws(
+      () => saveCache(
+        { provider: 'test', transactions: [tx('2', '2026-01-02', -20)] },
+        target,
+        { beforeCommit() { throw new Error('commit refused'); } },
+      ),
+      /commit refused/,
+    );
+    assert.equal(readFileSync(target, 'utf8'), before);
+    assert.deepEqual(leftoverTmp(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('saveCache: concurrent writers both succeed or the last one wins without ENOENT', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bukz-cache-'));
+  try {
+    const target = join(dir, 'transactions.json');
+    const writers = [];
+    for (let i = 0; i < 8; i += 1) {
+      writers.push(saveCacheInChild(target, {
+        provider: 'test',
+        stamp: i,
+        transactions: [tx(String(i), '2026-01-01', -1)],
+      }));
+    }
+    const results = await Promise.allSettled(writers);
+    for (const result of results) {
+      assert.equal(result.status, 'fulfilled', result.reason);
+      if (result.status === 'rejected') {
+        assert.equal(String(result.reason).includes('ENOENT'), false);
+      }
+    }
+    const saved = JSON.parse(readFileSync(target, 'utf8'));
+    assert.equal(saved.provider, 'test');
+    assert.ok(Number.isInteger(saved.stamp) && saved.stamp >= 0 && saved.stamp < 8);
+    assert.deepEqual(leftoverTmp(dir), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

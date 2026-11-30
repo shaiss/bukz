@@ -127,7 +127,11 @@ Visualization (read-only, localhost only)
 
 Feed (read-only; for famdash — not the dashboard)
   feed-serve      GET /api/feed/recent  (Bearer BUKZ_API_KEY; 401 if missing
-                  or wrong). Last cache only — never calls YNAB/Xero.
+                  or wrong). The HTTP handler reads the last cache only and
+                  never calls YNAB/Xero. A background pull refreshes the
+                  default cache every 3 hours (BUKZ_PULL_INTERVAL_HOURS,
+                  default 3; 0 disables; accepted range 0-168).
+                  --in FILE disables that timer.
                   No dollar figures in v0. ?amounts=1 is the only future
                   unlock and does not add figures yet. fundedPct is never
                   emitted. One cash_outlook; light is in the summary only.

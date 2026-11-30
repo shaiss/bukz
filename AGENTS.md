@@ -154,9 +154,11 @@ bound onto a public interface by accident. `GET /api/feed/recent` with
 `Authorization: Bearer $BUKZ_API_KEY`. Pure mappers live in `src/feed/feed.mjs`
 (no I/O). Default bind `127.0.0.1:7801`. Hosts other than `127.0.0.1`,
 `localhost`, and `::1` hard-fail unless `--allow-non-loopback` or
-`BUKZ_FEED_ALLOW_NON_LOOPBACK=1`. Contract: `docs/feed.md`. This repo is
-public — Cipher must CLEAR before that flag. Refusal errors do not include
-secrets.
+`BUKZ_FEED_ALLOW_NON_LOOPBACK=1`. The HTTP handler never calls YNAB; an
+in-process pull refreshes the default cache every 3 hours
+(`BUKZ_PULL_INTERVAL_HOURS`, default 3, accepted range 0–168, `0` disables; `--in` turns it off). Contract:
+`docs/feed.md`. This repo is public — Cipher must CLEAR before that flag.
+Refusal errors do not include secrets.
 
 ### Cross-file contracts to respect
 
